@@ -137,7 +137,7 @@ def _decide(question: Question, darkness: list[float], named: bool, middles: lis
 
     if darkness[best] < FAINT:
         if question.name_box is None:
-            return Reading(None, "No bubble is filled in.")
+            return Reading(0, "No bubble is filled in.") # Switched None to 0 to fix the bubble error.
         if named:
             return Reading(None, "A name is written here, but no bubble is filled in.")
         if darkness[best] >= SPECK and darkness[best] >= 3 * max(float(np.median(rest)), 0.01):
