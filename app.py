@@ -204,11 +204,12 @@ class ScanWorker(QObject):
 
         for path in page_counts:
             try:
-                for page, image in scan_pdf(path, template):
+                for rubrics in scan_pdf(path, template): # for loop for how many rubrics instead of per page
                     if self.cancelled:
                         break
-                    jpeg, width, height = encode_preview(image)
-                    self.page_scanned.emit(page, jpeg, width, height)
+                    for page, image in rubrics:  # now runs multiple times a page if there are multiple rubrics on that page
+                        jpeg, width, height = encode_preview(image)
+                        self.page_scanned.emit(page, jpeg, width, height)
                     done += 1
                     self.progress.emit(done, total)
             except Exception as error:
@@ -434,6 +435,8 @@ class PageCard(QWidget):
         status, colour = self.status()
         status_width = QFontMetrics(bold).horizontalAdvance(status) + 16 if status else 0
         suffix = f"  ·  page {self.page.page_number}"
+        if self.page.rubrics_on_page > 1: # adds a rubric number if there are multiple rubrics on the page
+            suffix += f"  ·  rubric {self.page.rubric}/{self.page.rubrics_on_page}"
         metrics = QFontMetrics(font)
         room = caption.width() - status_width - metrics.horizontalAdvance(suffix)
         name = metrics.elidedText(self.page.source.name, Qt.TextElideMode.ElideMiddle, max(room, 0))
@@ -853,7 +856,7 @@ class MainWindow(QMainWindow):
                 if problem:
                     self.review.page_list.select(index)
                     self.review.panel.focus_box(question.key)
-                    show_warning(self, "Can't export yet", f"{page.source.name}, page {page.page_number}, {question.label}: {problem}")
+                    show_warning(self, "Can't export yet", f"{page.source.name}, {page.where}, {question.label}: {problem}") # warning that says what page and what rubric is wrong.
                     return
 
         # Yellow boxes include the topic scores of pages that couldn't be read.

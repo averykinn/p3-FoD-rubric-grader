@@ -40,6 +40,9 @@ QUAD_AREA_TOLERANCE = 0.10
 ASPECT_TOLERANCE = 0.30
 # Below this similarity to the template, the page is reported as not a rubric.
 MIN_MATCH_SCORE = 0.35
+# Several rubrics scanned on one page are the same size, so a table smaller
+# than this fraction of the biggest one is something else. Erroneous.
+MIN_RELATIVE_AREA = 0.5
 
 
 class AlignmentError(Exception):
@@ -69,6 +72,10 @@ class Alignment:
     corners: np.ndarray  # table corners found in the scan, matching Template.corners order
     score: float  # similarity to the template, 1.0 = identical
 
+    @property
+    def matched(self) -> bool: #score to see if page looks like rubric 
+        return self.score >= MIN_MATCH_SCORE
+
 
 def load_template(pdf_path: str | Path = TEMPLATE_PDF, dpi: int = DEFAULT_DPI) -> Template:
     """Render the blank rubric and locate its table corners."""
@@ -86,12 +93,17 @@ def load_template(pdf_path: str | Path = TEMPLATE_PDF, dpi: int = DEFAULT_DPI) -
 
 
 def find_table_corners(image: np.ndarray, expected_aspect: float | None = None) -> np.ndarray:
-    """Find the four corners of the table border.
+    """Find the four corners of the biggest table border.
 
     Returns a 4x2 float32 array going clockwise around the table. Which corner
     comes first is arbitrary. If ``expected_aspect`` (long side / short side)
     is given, rectangles of a different shape are ignored.
     """
+    return find_tables(image, expected_aspect)[0]
+
+
+def find_tables(image: np.ndarray, expected_aspect: float | None = None) -> list[np.ndarray]: # finds all tables on a page. Returns all that are at least 1/2 the largest one.
+    """Find every table border on the page (one per rubric), biggest first."""
     gray = _to_gray(image)
     binary = _binarize(gray)
     # RETR_LIST rather than RETR_EXTERNAL: on a scan with a dark surround the
@@ -99,10 +111,10 @@ def find_table_corners(image: np.ndarray, expected_aspect: float | None = None) 
     contours, _ = cv2.findContours(binary, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
 
     min_area = MIN_AREA_FRACTION * gray.shape[0] * gray.shape[1]
-    best, best_area = None, 0.0
+    found = []
     for contour in contours:
         area = cv2.contourArea(contour)
-        if area < min_area or area <= best_area:
+        if area < min_area: # removed or biggest area to run multiple times. If less than min area, ignore table
             continue
         # Cheap check first: a table border has no big dents in its outline.
         if area / cv2.contourArea(cv2.convexHull(contour)) < MIN_SOLIDITY:
@@ -119,35 +131,83 @@ def find_table_corners(image: np.ndarray, expected_aspect: float | None = None) 
             long_side, short_side = sorted([sides[0] + sides[2], sides[1] + sides[3]], reverse=True)
             if abs(long_side / short_side - expected_aspect) / expected_aspect > ASPECT_TOLERANCE:
                 continue
-        best, best_area = corners, area
+        found.append((area, corners))
 
-    if best is None:
+    if not found:
         raise AlignmentError("Could not find the rubric table border on this page.")
-    return best
+    found.sort(key=lambda item: item[0], reverse=True)
+    biggest = found[0][0]
+    return [corners for area, corners in found if area >= MIN_RELATIVE_AREA * biggest]
 
 
-def align(image: np.ndarray, template: Template) -> Alignment:
-    """Warp a scanned page so it sits exactly on top of the template."""
+def align(image: np.ndarray, template: Template) -> Alignment: # only finds the best one. I moved the code to align_all() so less clutter.
+    """Warp a scanned page so it sits exactly on top of the template.
+
+    If the page holds several rubrics, this returns the best match; use
+    align_all() to get every one.
+    """
+    return max(align_all(image, template), key=lambda alignment: alignment.score)
+
+
+def align_all(image: np.ndarray, template: Template) -> list[Alignment]: #basically align but for all rubrics on a page. The code was just ripped from there.
+    """Straighten every rubric on a scanned page, in reading order.
+
+    A rubric-sized table that doesn't look like the rubric is included with
+    matched False, so it isn't silently dropped. Raises AlignmentError if
+    nothing on the page matches.
+    """
     gray = _to_gray(image)
     aspect = max(template.table_aspect, 1 / template.table_aspect)
-    corners = find_table_corners(gray, expected_aspect=aspect)
-
-    best: Alignment | None = None
-    for shift in range(4):
-        candidate = np.roll(corners, shift, axis=0)
-        homography = cv2.getPerspectiveTransform(candidate, template.corners)
-        warped_gray = cv2.warpPerspective(gray, homography, template.size, borderValue=255)
-        score = _similarity(warped_gray, template.gray)
-        if best is None or score > best.score:
-            best = Alignment(warped_gray, homography, candidate, score)
-
-    if best.score < MIN_MATCH_SCORE:
-        raise AlignmentError(
-            f"Found a table, but the page does not look like the rubric (match score {best.score:.2f})."
-        )
     border = (255, 255, 255) if image.ndim == 3 else 255
-    best.image = cv2.warpPerspective(image, best.homography, template.size, borderValue=border)
-    return best
+    template_flat = _flatten(template.gray)
+
+    results = []
+    for corners in find_tables(gray, expected_aspect=aspect):
+        best: Alignment | None = None
+        for shift in range(4):
+            candidate = np.roll(corners, shift, axis=0)
+            homography = cv2.getPerspectiveTransform(candidate, template.corners)
+            warped_gray = cv2.warpPerspective(gray, homography, template.size, borderValue=255)
+            score = _similarity(_flatten(warped_gray), template_flat)
+            if best is None or score > best.score:
+                best = Alignment(warped_gray, homography, candidate, score) # changes color and stores the best version of an alignment.
+        best.image = cv2.warpPerspective(image, best.homography, template.size, borderValue=border)
+        results.append(best)
+
+    rubrics = [result for result in results if result.matched]
+    if not rubrics:
+        top = max(result.score for result in results)
+        raise AlignmentError(f"Found a table, but the page does not look like the rubric (match score {top:.2f}).")
+    return _reading_order(results, rubrics, template)
+    # If it finds one rubric and thinks there are others, it will return them all, but the ones that don't match will have matched = False. The user can then manually verifies.
+
+
+def _reading_order(alignments: list[Alignment], rubrics: list[Alignment], template: Template) -> list[Alignment]:
+    """Sort rubrics top row first, left to right, as the paper reads upright.
+
+    The sheet may be scanned upside down or sideways, so "up" is taken from
+    the rubrics themselves (the ones that matched the template).
+    """
+    # Which way the rubrics' top edge (top-left -> top-right) points, snapped to a quarter turn.
+    angles = []
+    for rubric in rubrics:
+        dx, dy = rubric.corners[1] - rubric.corners[0]
+        angles.append(np.arctan2(dy, dx))
+    quarter = round(float(np.median(angles)) / (np.pi / 2)) % 4
+    # Rotating by that many quarter turns back makes the rubrics upright.
+    upright = np.array([[[1, 0], [0, 1]], [[0, 1], [-1, 0]], [[-1, 0], [0, -1]], [[0, -1], [1, 0]]])[quarter]
+    centres = [upright @ alignment.corners.mean(axis=0) for alignment in alignments]
+
+    # Rubrics whose centres are less than half a rubric's height apart are in the same row.
+    tl, _, _, bl = rubrics[0].corners
+    rubric_height = np.linalg.norm(bl - tl) * template.size[1] / (template.corners[3][1] - template.corners[0][1])
+    rows: list[list[int]] = []
+    for i in sorted(range(len(alignments)), key=lambda i: centres[i][1]):
+        if rows and abs(centres[i][1] - centres[rows[-1][0]][1]) < rubric_height / 2:
+            rows[-1].append(i)
+        else:
+            rows.append([i])
+    return [alignments[i] for row in rows for i in sorted(row, key=lambda i: centres[i][0])]
 
 
 def draw_debug(image: np.ndarray, alignment: Alignment) -> np.ndarray:
@@ -167,19 +227,25 @@ def _to_gray(image: np.ndarray) -> np.ndarray:
 
 def _binarize(gray: np.ndarray) -> np.ndarray:
     """Ink becomes white (255), paper becomes black (0)."""
-    # Even out shadows and uneven lighting first, by dividing by an estimate
-    # of the paper's brightness (the page with every mark smaller than about
-    # 1/30 of its width wiped out). Otherwise one threshold for the whole page
-    # turns a shadowed area into "ink" and the table border gets lost in it.
-    small = cv2.resize(gray, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
-    size = max(small.shape) // 30 | 1
-    paper = cv2.morphologyEx(small, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)))
-    paper = cv2.resize(paper, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_LINEAR)
-    gray = cv2.divide(gray, np.maximum(paper, 1), scale=255)
+    # Even out shadows and uneven lighting first. Otherwise one threshold for
+    # the whole page turns a shadowed area into "ink" and the table border
+    # gets lost in it.
+    gray = _flatten(gray)
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
     _, binary = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
     # Close 1-pixel gaps so a faintly scanned border stays in one piece.
     return cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+
+
+def _flatten(gray: np.ndarray) -> np.ndarray: # Ripped code from _binarize. It makes the contrast between what is paper and what is a rubric stronger.
+    """Divide by an estimate of the paper's brightness (the page with every
+    mark smaller than about 1/30 of its width wiped out), so shadows and a
+    scanner's grey cast become white paper and only the marks stay dark."""
+    small = cv2.resize(gray, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
+    size = max(small.shape) // 30 | 1
+    paper = cv2.morphologyEx(small, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)))
+    paper = cv2.resize(paper, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_LINEAR)
+    return cv2.divide(gray, np.maximum(paper, 1), scale=255)
 
 
 def _refine_corners(contour: np.ndarray) -> np.ndarray:

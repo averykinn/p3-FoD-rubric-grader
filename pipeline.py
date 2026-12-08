@@ -19,7 +19,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from aligner import AlignmentError, Template, align, load_template
+from aligner import AlignmentError, Template, align_all, load_template
 from grader import QUESTIONS, read_page
 from rasterizer import DEFAULT_DPI, rasterize_page
 
@@ -28,8 +28,8 @@ from rasterizer import DEFAULT_DPI, rasterize_page
 # scales every page to the template's size anyway.
 MAX_RENDER_SIDE = 3000  # pixels
 
-COLUMNS = ["File", "Page"] + [question.label for question in QUESTIONS] + ["Comments"]
-LABEL_COLUMNS = 2  # File and Page name each row
+COLUMNS = ["File", "Page", "Rubric"] + [question.label for question in QUESTIONS] + ["Comments"]
+LABEL_COLUMNS = 3  # File, Page and Rubric name each row
 
 QUESTIONS_BY_KEY = {question.key: question for question in QUESTIONS}
 
@@ -49,6 +49,15 @@ class PageResult:
     notes: dict[str, str] = field(default_factory=dict)  # boxes worth a second look, and why
     comments: str = ""
     error: str = ""  # set when the page couldn't be straightened, so nothing was read
+    rubric: int = 1  # which rubric on the page
+    rubrics_on_page: int = 1
+
+    @property
+    def where(self) -> str:
+        # "page 2", or "page 2, rubric 3 of 4" when the page held several rubrics.
+        if self.rubrics_on_page == 1:
+            return f"page {self.page_number}"
+        return f"page {self.page_number}, rubric {self.rubric} of {self.rubrics_on_page}"
 
 
 @cache
@@ -63,10 +72,11 @@ def count_pages(pdf_path: str | Path) -> int:
         return doc.page_count
 
 
-def scan_pdf(pdf_path: str | Path, template: Template) -> Iterator[tuple[PageResult, np.ndarray]]:
+def scan_pdf(pdf_path: str | Path, template: Template) -> Iterator[list[tuple[PageResult, np.ndarray]]]:
     # Straighten and read every page of a PDF, one page at a time.
-    # Yields (result, image) where image is the straightened page, or the page
-    # as it was if it couldn't be straightened.
+    # Yields one list per page with (result, image) for each rubric on it,
+    # where image is the straightened rubric, or the page as it was if
+    # nothing on it could be straightened.
     pdf_path = Path(pdf_path)
     with pymupdf.open(pdf_path) as doc:
         _check_readable(doc)
@@ -75,20 +85,35 @@ def scan_pdf(pdf_path: str | Path, template: Template) -> Iterator[tuple[PageRes
             yield scan_page(image, pdf_path, index + 1, template)
 
 
-def scan_page(image: np.ndarray, source: Path, page_number: int, template: Template) -> tuple[PageResult, np.ndarray]:
+def scan_page(image: np.ndarray, source: Path, page_number: int, template: Template) -> list[tuple[PageResult, np.ndarray]]:
     try:
-        alignment = align(image, template)
-        readings = read_page(alignment.image, template, DEFAULT_DPI)
-    except Exception as error:  # one odd page shouldn't stop the rest of the PDF
-        message = str(error) if isinstance(error, AlignmentError) else f"{type(error).__name__}: {error}"
-        answers = {question.key: "" for question in QUESTIONS}
-        # Every topic needs a score, so mark those boxes for checking until they're typed in.
-        notes = {question.key: UNREAD_NOTE for question in QUESTIONS if question.name_box is None}
-        return PageResult(source, page_number, answers, notes, error=message), image
+        alignments = align_all(image, template) # finds every rubric, straightens them.
+    except Exception as error:  # if one doesn't read the rest aren't stopped
+        return [(_unread(source, page_number, error), image)]
 
-    answers = {key: "" if reading.value is None else str(reading.value) for key, reading in readings.items()}
-    notes = {key: reading.note for key, reading in readings.items() if reading.note}
-    return PageResult(source, page_number, answers, notes), alignment.image
+    results = []
+    for number, alignment in enumerate(alignments, start=1):
+        try:
+            if not alignment.matched: # error
+                raise AlignmentError(f"Found something that doesn't look like a rubric (match score {alignment.score:.2f}).")
+            readings = read_page(alignment.image, template, DEFAULT_DPI)
+        except Exception as error:  # one odd rubric shouldn't stop the rest of the page
+            result = _unread(source, page_number, error)
+        else:
+            answers = {key: "" if reading.value is None else str(reading.value) for key, reading in readings.items()}
+            notes = {key: reading.note for key, reading in readings.items() if reading.note}
+            result = PageResult(source, page_number, answers, notes)
+        result.rubric, result.rubrics_on_page = number, len(alignments)
+        results.append((result, alignment.image))
+    return results
+
+
+def _unread(source: Path, page_number: int, error: Exception) -> PageResult: # the same error used before, but now it is a function because it will be reused if there are multiple messed up rubrics on a page.
+    message = str(error) if isinstance(error, AlignmentError) else f"{type(error).__name__}: {error}"
+    answers = {question.key: "" for question in QUESTIONS}
+    # Every topic needs a score, so mark those boxes for checking until they're typed in.
+    notes = {question.key: UNREAD_NOTE for question in QUESTIONS if question.name_box is None}
+    return PageResult(source, page_number, answers, notes, error=message)
 
 
 def check_answer(key: str, text: str) -> str:
@@ -112,7 +137,7 @@ def write_xlsx(pages: Iterable[PageResult], xlsx_path: str | Path) -> None:
     sheet.append(COLUMNS)
     for page in pages:
         scores = [_score_value(page.answers.get(question.key, "")) for question in QUESTIONS]
-        sheet.append([page.source.name, page.page_number, *scores, page.comments.strip() or None])
+        sheet.append([page.source.name, page.page_number, page.rubric, *scores, page.comments.strip() or None]) # Rubric number is now in the excel
         # A comment like "= needs work" would otherwise be saved as a formula.
         sheet.cell(sheet.max_row, len(COLUMNS)).data_type = "s"
 
@@ -132,7 +157,7 @@ def write_xlsx(pages: Iterable[PageResult], xlsx_path: str | Path) -> None:
         row[-1].alignment = Alignment(vertical="top", wrap_text=True)
 
     file_width = max([len(COLUMNS[0])] + [len(str(cell.value)) for cell in sheet["A"][1:]])
-    widths = [min(file_width + 2, 50), 8] + [max(len(question.label) + 2, 8) for question in QUESTIONS] + [60]
+    widths = [min(file_width + 2, 50), 8, 8] + [max(len(question.label) + 2, 8) for question in QUESTIONS] + [60] # widths for excel columns
     for index, width in enumerate(widths, 1):
         sheet.column_dimensions[get_column_letter(index)].width = width
     sheet.freeze_panes = sheet.cell(2, LABEL_COLUMNS + 1)
