@@ -20,13 +20,20 @@ py -m venv .venv
 2. **Review screen:** the pages are listed on the left. Click one to see its scores
    on the right, and type over any that are wrong. Yellow boxes are ones the reader
    wasn't sure about (hover for why); press Enter to keep a yellow box's value.
+   **Class Time, Team # and Round #** are handwritten, so they aren't read
+   automatically: a close-up of the rubric's top line is shown above their boxes,
+   and you type in what's written there. Team # must be 1-10 and Round # 0-5;
+   Class Time can be anything ("9", "10 AM", "Noon"). These boxes stay yellow
+   until they're filled in with a valid value, and an out-of-range number blocks
+   the export.
    Ctrl+PageDown / Ctrl+PageUp move to the next / previous page. If a page couldn't
    be lined up with the rubric, its topic boxes stay yellow until you type the
    scores in from the paper.
-3. **Export to Excel** writes an `.xlsx` workbook with one row per page: file, page,
-   the four topic scores, each member's participation score and the comments. The
-   header row names every column, the File and Page columns label every row, and
-   both stay on screen while scrolling. Scores are saved as numbers.
+3. **Export to Excel** writes an `.xlsx` workbook with one row per rubric: file, page,
+   rubric, class time, team #, round #, the four topic scores, each member's
+   participation score and the comments. The header row names every column, the
+   File, Page, Rubric, Class Time, Team # and Round # columns label every row, and
+   they stay on screen while scrolling. Scores are saved as numbers.
 
 The "Underachieved (score = 0-4)" column only has four bubbles, which are read as
 1-4. A score of 0 has to be typed in on the review screen.

@@ -4,6 +4,8 @@
 #    "Upload PDF(s)". Every page is straightened and its bubbles are read.
 # 2. Review screen: the pages are listed on the left. Click one to see the
 #    scores read from it on the right, and type over any that are wrong.
+#    Class Time, Team # and Round # are handwritten, so they need to be manually
+#    typed in from a screenshot provided at the top of the Review section.
 #    Yellow boxes are ones the reader wasn't sure about (hover for why).
 # 3. "Export to Excel" saves every page's scores to the export destination.
 #
@@ -51,7 +53,7 @@ from PySide6.QtWidgets import (
 )
 
 from grader import QUESTIONS
-from pipeline import PageResult, check_answer, count_pages, get_template, scan_pdf, write_xlsx
+from pipeline import HEADER_FIELDS, PageResult, check_answer, count_pages, get_template, header_strip, missing_header, scan_pdf, write_xlsx
 
 UPLOAD_ORANGE = "#FFA042"
 UPLOAD_ORANGE_HOVER = "#FF8E1F"  # while files are dragged over the panel
@@ -92,6 +94,8 @@ QPushButton#secondary:hover {{ background: #B9B9B9; }}
 
 #reviewPanel {{ background: {PANEL_ORANGE}; }}
 #reviewScroll, #reviewContent {{ background: transparent; }}
+#headerPicture {{ background: white; border: 2px solid white; }}
+#headerHint {{ font-size: 14px; color: #4A2E00; }}
 #reviewTitle {{ font-size: 30px; font-weight: bold; color: black; padding-top: 6px; }}
 #hint {{ font-size: 15px; color: black; background: rgba(255, 255, 255, 0.55); border-radius: 8px; padding: 8px 12px; }}
 #fieldLabel {{ font-size: 25px; color: black; }}
@@ -175,7 +179,7 @@ def plural(number: int, word: str, words: str | None = None) -> str:
 class ScanWorker(QObject):
     # Reads PDFs on a background thread so the window stays responsive.
     progress = Signal(int, int)  # pages finished, total pages
-    page_scanned = Signal(object, object, int, int)  # PageResult, JPEG bytes, image width, image height
+    page_scanned = Signal(object, object, int, int, object)  # PageResult, JPEG bytes, image width, image height, header line JPEG (b"" if none)
     finished = Signal(list)  # [(file name, reason)] for files that couldn't be read
 
     def __init__(self, paths: list[Path]):
@@ -209,7 +213,9 @@ class ScanWorker(QObject):
                         break
                     for page, image in rubrics:  # now runs multiple times a page if there are multiple rubrics on that page
                         jpeg, width, height = encode_preview(image)
-                        self.page_scanned.emit(page, jpeg, width, height)
+                        # A page that couldn't be straightened has no header line in a known place.
+                        header = b"" if page.error else encode_preview(header_strip(image))[0]
+                        self.page_scanned.emit(page, jpeg, width, height, header)
                     done += 1
                     self.progress.emit(done, total)
             except Exception as error:
@@ -395,10 +401,11 @@ class PageCard(QWidget):
     FRAME = 6  # width of the blue frame around the selected page
     _ids = count()
 
-    def __init__(self, page: PageResult, jpeg: bytes, width: int, height: int):
+    def __init__(self, page: PageResult, jpeg: bytes, width: int, height: int, header_jpeg: bytes = b""):
         super().__init__()
         self.page = page
         self.jpeg = jpeg
+        self.header_jpeg = header_jpeg  # close-up image of the Class Time / Team # / Round # line
         self.aspect = height / width
         self.selected = False
         self.cache_key = f"page-{next(self._ids)}"
@@ -498,8 +505,8 @@ class PageList(QScrollArea):
         self.cards: list[PageCard] = []
         self.current = -1
 
-    def add_page(self, page: PageResult, jpeg: bytes, width: int, height: int) -> None:
-        card = PageCard(page, jpeg, width, height)
+    def add_page(self, page: PageResult, jpeg: bytes, width: int, height: int, header_jpeg: bytes = b"") -> None:
+        card = PageCard(page, jpeg, width, height, header_jpeg)
         index = len(self.cards)
         card.clicked.connect(lambda: self.select(index))
         self.cards.append(card)
@@ -547,6 +554,45 @@ class ScoreBox(QLineEdit):
             self.style().polish(self)
 
 
+class HeaderBox(ScoreBox):
+    # A box for one of the handwritten blanks at the top of the rubric.
+    def __init__(self, key: str, max_length: int, numbers_only: bool):
+        super().__init__(key)
+        pattern = rf"\d{{0,{max_length}}}" if numbers_only else rf".{{0,{max_length}}}"
+        self.setValidator(QRegularExpressionValidator(QRegularExpression(pattern), self))
+        self.setMaxLength(max_length)
+
+
+class HeaderPicture(QLabel):
+    # The handwritten Class Time / Team # / Round # line, cut out of the scan
+    # and shown as wide as the panel allows, so it can be typed in below.
+    def __init__(self):
+        super().__init__(objectName="headerPicture")
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.source = QPixmap()
+
+    def set_jpeg(self, jpeg: bytes) -> None:
+        self.source = QPixmap.fromImage(QImage.fromData(jpeg)) if jpeg else QPixmap()
+        self.setVisible(not self.source.isNull())
+        self._rescale()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._rescale()
+
+    def _rescale(self) -> None:
+        if self.source.isNull():
+            self.clear()
+            return
+        width = max(self.width() - 4, 50)
+        ratio = self.devicePixelRatioF()
+        scaled = self.source.scaledToWidth(round(width * ratio), Qt.TransformationMode.SmoothTransformation)
+        scaled.setDevicePixelRatio(ratio)
+        self.setFixedHeight(round(scaled.height() / ratio) + 4)
+        self.setPixmap(scaled)
+
+
 class ReviewPanel(QFrame):
     # The orange panel on the right of the review screen.
     edited = Signal()  # the page on show was changed
@@ -556,6 +602,7 @@ class ReviewPanel(QFrame):
         self.page: PageResult | None = None
         self.loading = False
         self.boxes: dict[str, ScoreBox] = {}
+        self.header_boxes: dict[str, HeaderBox] = {}
 
         # "Start over" sits in the top-left corner, level with the centred title.
         self.start_over_button = QPushButton("‹ Start over", objectName="link")
@@ -566,6 +613,9 @@ class ReviewPanel(QFrame):
         header.addWidget(self.start_over_button, 0, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.hint = QLabel(objectName="hint", wordWrap=True)
         self.hint.hide()
+        self.header_picture = HeaderPicture()
+        self.header_picture.hide()
+        self.header_hint = QLabel("Type in the following information for group identification:", objectName="headerHint", wordWrap=True)
 
         # One grid for all the score boxes so they line up. The outer columns
         # stretch to keep the labels and boxes centred; the rules span all four.
@@ -575,6 +625,20 @@ class ReviewPanel(QFrame):
         form.setColumnStretch(0, 1)
         form.setColumnStretch(3, 1)
         row = 0
+        for blank in HEADER_FIELDS:
+            label = QLabel(f"{blank.label}:", objectName="fieldLabel")
+            box = HeaderBox(blank.key, blank.max_length, numbers_only=blank.highest is not None)
+            box.textEdited.connect(lambda text, key=blank.key: self._header_edited(key, text))
+            box.returnPressed.connect(lambda key=blank.key: self.header_boxes[key].focusNextChild())
+            if blank.highest is not None:
+                box.setToolTip(f"1 to {blank.highest}")
+            label.setBuddy(box)
+            self.header_boxes[blank.key] = box
+            form.addWidget(label, row, 1, Qt.AlignmentFlag.AlignRight)
+            form.addWidget(box, row, 2)
+            row += 1
+        form.addWidget(self._rule(), row, 0, 1, 4)
+        row += 1
         for question in QUESTIONS:
             if question.key == "member_1":
                 form.addWidget(self._rule(), row, 0, 1, 4)
@@ -609,6 +673,8 @@ class ReviewPanel(QFrame):
         column.setSpacing(10)
         column.addLayout(header)
         column.addWidget(self.hint)
+        column.addWidget(self.header_hint)
+        column.addWidget(self.header_picture)
         column.addLayout(form)
         column.addSpacing(4)
         column.addLayout(comments_row)
@@ -637,10 +703,19 @@ class ReviewPanel(QFrame):
         rule.setContentsMargins(0, 0, 0, 0)
         return rule
 
-    def show_page(self, page: PageResult | None) -> None:
+    def show_page(self, page: PageResult | None, header_jpeg: bytes = b"") -> None:
         self.page = page
         self.setEnabled(page is not None)
         self.loading = True
+        self.header_picture.set_jpeg(header_jpeg)
+        self.header_hint.setText(
+            "Type in the class time, team number, and round number. If not clear, view the top of the rubric on the left."
+            if header_jpeg or page is None
+            else "Type in what's written at the top of the rubric (see the page on the left):"
+        )
+        for key, box in self.header_boxes.items():
+            box.setText(page.header.get(key, "") if page else "")
+            self._restyle_header(key)
         for key, box in self.boxes.items():
             box.setText(page.answers.get(key, "") if page else "")
             self._restyle(key)
@@ -657,6 +732,23 @@ class ReviewPanel(QFrame):
         self._update_hint()
         self.edited.emit()
 
+    def _header_edited(self, key: str, text: str) -> None:
+        if self.page is None:
+            return
+        self.page.header[key] = text
+        self._restyle_header(key)
+        self.edited.emit()
+
+    def _restyle_header(self, key: str) -> None:
+        box = self.header_boxes[key]
+        problem = check_answer(key, box.text())
+        if problem:
+            box.set_state("check", problem) # If invalid, show the reason in the tooltip
+        elif not box.text().strip():
+            box.set_state("check", "Fill in what's written at the top of the rubric.")
+        else:
+            box.set_state("", "")
+
     def _box_accepted(self, key: str) -> None:
         # Enter keeps a yellow box's value and moves on to the next box.
         if self.page is not None and self.page.notes.pop(key, None) is not None:
@@ -668,8 +760,9 @@ class ReviewPanel(QFrame):
         self.boxes[key].focusNextChild()
 
     def focus_box(self, key: str) -> None:
-        self.boxes[key].setFocus()
-        self.scroll.ensureWidgetVisible(self.boxes[key])
+        box = self.header_boxes.get(key) or self.boxes[key]
+        box.setFocus()
+        self.scroll.ensureWidgetVisible(box)
 
     def _comments_changed(self) -> None:
         if self.page is not None and not self.loading:
@@ -787,10 +880,10 @@ class MainWindow(QMainWindow):
         self.worker.finished.connect(self.scan_finished)
         self.thread.start()
 
-    @Slot(object, object, int, int)
-    def add_page(self, page: PageResult, jpeg: bytes, width: int, height: int) -> None:
+    @Slot(object, object, int, int, object)
+    def add_page(self, page: PageResult, jpeg: bytes, width: int, height: int, header_jpeg: bytes = b"") -> None:
         self.pages.append(page)
-        self.review.page_list.add_page(page, jpeg, width, height)
+        self.review.page_list.add_page(page, jpeg, width, height, header_jpeg)
         self.unsaved = True
 
     @Slot(list)
@@ -823,7 +916,7 @@ class MainWindow(QMainWindow):
 
     @Slot(int)
     def show_page(self, index: int) -> None:
-        self.review.panel.show_page(self.pages[index])
+        self.review.panel.show_page(self.pages[index], self.review.page_list.cards[index].header_jpeg)
 
     @Slot()
     def page_edited(self) -> None:
@@ -835,7 +928,7 @@ class MainWindow(QMainWindow):
         target = page_list.current + step
         if 0 <= target < len(page_list.cards):
             page_list.select(target)
-            self.review.panel.focus_box(QUESTIONS[0].key)
+            self.review.panel.focus_box(HEADER_FIELDS[0].key)
 
     def start_over(self) -> None:
         if self.unsaved and not ask_yes_no(self, "Start over?", "The scores on this screen haven't been exported yet. Start over anyway?"):
@@ -851,21 +944,26 @@ class MainWindow(QMainWindow):
 
     def export(self) -> None:
         for index, page in enumerate(self.pages):
-            for question in QUESTIONS:
-                problem = check_answer(question.key, page.answers.get(question.key, ""))
+            fields = [(header.key, header.label, page.header.get(header.key, "")) for header in HEADER_FIELDS]
+            fields += [(question.key, question.label, page.answers.get(question.key, "")) for question in QUESTIONS]
+            for key, label, text in fields:
+                problem = check_answer(key, text)
                 if problem:
                     self.review.page_list.select(index)
-                    self.review.panel.focus_box(question.key)
-                    show_warning(self, "Can't export yet", f"{page.source.name}, {page.where}, {question.label}: {problem}") # warning that says what page and what rubric is wrong.
+                    self.review.panel.focus_box(key)
+                    show_warning(self, "Can't export yet", f"{page.source.name}, {page.where}, {label}: {problem}") # warning that says what page and what rubric is wrong.
                     return
 
         # Yellow boxes include the topic scores of pages that couldn't be read.
         to_check = sum(len(page.notes) for page in self.pages)
-        if to_check and not ask_yes_no(
-            self,
-            "Export anyway?",
-            f"{plural(to_check, 'yellow box', 'yellow boxes')} {'hasn’t' if to_check == 1 else 'haven’t'} been checked yet.\n\nExport anyway?",
-        ):
+        # Class Time, Team # and Round # are typed in by hand, so point out any that were missed.
+        unlabelled = sum(1 for page in self.pages if missing_header(page))
+        problems = []
+        if to_check:
+            problems.append(f"{plural(to_check, 'yellow box', 'yellow boxes')} {'hasn’t' if to_check == 1 else 'haven’t'} been checked yet.")
+        if unlabelled:
+            problems.append(f"{plural(unlabelled, 'rubric is', 'rubrics are')} missing the Class Time, Team # or Round #.")
+        if problems and not ask_yes_no(self, "Export anyway?", "\n".join(problems) + "\n\nExport anyway?"):
             return
 
         path = self.export_path()
