@@ -13,11 +13,14 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 import fakes  # noqa: E402
 from pipeline import (  # noqa: E402
     COLUMNS,
+    HEADER_AREA,
     PageResult,
     _render_dpi,
     check_answer,
     count_pages,
     get_template,
+    header_strip,
+    missing_header,
     scan_pdf,
     write_xlsx,
 )
@@ -120,6 +123,18 @@ def test_broken_pdf_is_refused(tmp_path):
         ("quality", "x", False),
         ("member_2", "5", True),
         ("member_2", "6", False),
+        ("team", "", True),
+        ("team", "1", True),
+        ("team", "10", True),
+        ("team", "0", False),
+        ("team", "11", False),
+        ("team", "x", False),
+        ("round", "5", True),
+        ("round", "6", False),
+        ("round", "0", False),
+        ("class_time", "9", True),
+        ("class_time", "10 AM", True),
+        ("class_time", "Noon", True),
     ],
 )
 def test_check_answer(key, text, ok):
@@ -128,8 +143,11 @@ def test_check_answer(key, text, ok):
 
 def test_write_xlsx(tmp_path):
     pages = [
-        PageResult(Path("scans/monday.pdf"), 1, dict(EXPECTED_TEXT), comments='Great demo, "clear" slides\nsecond line'),
-        PageResult(Path("scans/tuesday.pdf"), 3, {"presentation": " 7 "}, error="Could not find the table."),
+        PageResult(
+            Path("scans/monday.pdf"), 1, dict(EXPECTED_TEXT), comments='Great demo, "clear" slides\nsecond line',
+            header={"class_time": "10 AM", "team": "4", "round": " 2 "},
+        ),
+        PageResult(Path("scans/tuesday.pdf"), 3, {"presentation": " 7 "}, error="Could not find the table.", rubric=2, rubrics_on_page=2),
     ]
     out = tmp_path / "grades.xlsx"
     write_xlsx(pages, out)
@@ -137,17 +155,41 @@ def test_write_xlsx(tmp_path):
     sheet = openpyxl.load_workbook(out).active
     rows = list(sheet.iter_rows(values_only=True))
     assert list(rows[0]) == COLUMNS == [
-        "File", "Page", "Presentation", "Quality", "Delivery", "QA",
+        "File", "Page", "Rubric", "Class Time", "Team #", "Round #", "Presentation", "Quality", "Delivery", "QA",
         "Member #1", "Member #2", "Member #3", "Member #4", "Member #5", "Member #6", "Comments",
     ]
-    assert rows[1] == ("monday.pdf", 1, 8, 10, 9, 10, 4, 3, 5, None, None, None, 'Great demo, "clear" slides\nsecond line')
-    assert rows[2] == ("tuesday.pdf", 3, 7) + (None,) * 10
+    assert rows[1] == ("monday.pdf", 1, 1, "10 AM", 4, 2, 8, 10, 9, 10, 4, 3, 5, None, None, None, 'Great demo, "clear" slides\nsecond line')
+    assert rows[2] == ("tuesday.pdf", 3, 2, None, None, None, 7) + (None,) * 10
     assert len(rows) == 3
 
-    # The header row and the File and Page columns are bold and stay on screen.
+    # The header row and the File, Page, Rubric, Class Time, Team # and Round # columns are bold and stay on screen.
     assert all(cell.font.bold for cell in sheet[1])
-    assert sheet["A2"].font.bold and sheet["B2"].font.bold and not sheet["C2"].font.bold
-    assert sheet.freeze_panes == "C2"
+    assert all(sheet.cell(2, column).font.bold for column in range(1, 7)) and not sheet["G2"].font.bold
+    assert sheet.freeze_panes == "G2"
+
+
+def test_class_time_cant_turn_into_a_formula(tmp_path):
+    page = PageResult(Path("a.pdf"), 1, {}, header={"class_time": "=9", "team": "3", "round": "1"})
+    out = tmp_path / "grades.xlsx"
+    write_xlsx([page], out)
+    sheet = openpyxl.load_workbook(out).active
+    assert sheet["D2"].value == "=9" and sheet["D2"].data_type == "s"
+    assert sheet["E2"].value == 3 and sheet["F2"].value == 1
+
+
+def test_missing_header():
+    page = PageResult(Path("a.pdf"), 1, {}, header={"class_time": "9", "team": " "})
+    assert missing_header(page) == ["Team #", "Round #"]
+    page.header.update(team="2", round="5")
+    assert missing_header(page) == []
+
+
+def test_header_strip_is_the_top_line(template):
+    strip = header_strip(fakes.blank_page(template))
+    scale = 150 / 72
+    left, top, right, bottom = (round(v * scale) for v in HEADER_AREA)
+    assert strip.shape[:2] == (bottom - top, right - left)
+    assert strip.mean() < 250  # the printed "Class Time: ... Team # ..." text is in it
 
 
 def test_xlsx_comments_cant_turn_into_formulas_and_scores_are_tidied(tmp_path):
@@ -156,6 +198,6 @@ def test_xlsx_comments_cant_turn_into_formulas_and_scores_are_tidied(tmp_path):
     out = tmp_path / "grades.xlsx"
     write_xlsx(pages, out)
     sheet = openpyxl.load_workbook(out).active
-    assert [cell.value for cell in sheet["M"][1:]] == comments
-    assert {cell.data_type for cell in sheet["M"][1:]} == {"s"}  # text, not formulas
-    assert {cell.value for cell in sheet["D"][1:]} == {5}
+    assert [cell.value for cell in sheet["Q"][1:]] == comments
+    assert {cell.data_type for cell in sheet["Q"][1:]} == {"s"}  # text, not formulas
+    assert {cell.value for cell in sheet["H"][1:]} == {5}

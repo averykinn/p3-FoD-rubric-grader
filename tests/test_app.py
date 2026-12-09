@@ -285,7 +285,7 @@ def test_ctrl_page_down_moves_between_pages(window, demo_pdf):
     box.setFocus()
     QTest.keyClick(box, Qt.Key.Key_PageDown, Qt.KeyboardModifier.ControlModifier)
     assert window.review.page_list.current == 1
-    assert QApplication.focusWidget() is window.review.panel.boxes["presentation"]
+    assert QApplication.focusWidget() is window.review.panel.header_boxes["class_time"]
     QTest.keyClick(QApplication.focusWidget(), Qt.Key.Key_PageUp, Qt.KeyboardModifier.ControlModifier)
     assert window.review.page_list.current == 0
 
@@ -367,3 +367,51 @@ def test_closing_with_unexported_scores_asks_first(window, demo_pdf, dialogs):
     window.close()
     assert window.isVisible()
     assert dialogs.titles("ask") == ["Quit without exporting?"]
+
+
+def test_header_is_typed_in_and_exported(window, demo_pdf, dialogs):
+    scan(window, [demo_pdf])
+    panel = window.review.panel
+    # The straightened pages show their handwritten header line up close; the unreadable one doesn't.
+    assert not panel.header_picture.isHidden() and panel.header_picture.pixmap() is not None
+    window.review.page_list.select(2)
+    assert panel.header_picture.isHidden()
+
+    window.review.page_list.select(0)
+    type_into(panel.header_boxes["class_time"], "10 AM")
+    type_into(panel.header_boxes["team"], "4")
+    type_into(panel.header_boxes["round"], "2")
+    assert window.pages[0].header == {"class_time": "10 AM", "team": "4", "round": "2"}
+    window.review.page_list.select(1)
+    assert panel.header_boxes["team"].text() == ""
+    window.review.page_list.select(0)
+    assert panel.header_boxes["team"].text() == "4"
+
+    window.export()
+    assert "2 rubrics are missing the Class Time, Team # or Round #." in dialogs.shown[0][2]
+    rows = read_sheet(window.export_path())
+    assert (rows[0]["Class Time"], rows[0]["Team #"], rows[0]["Round #"]) == ("10 AM", 4, 2)
+    assert rows[1]["Team #"] is None
+
+
+@pytest.mark.parametrize("key, text", [("team", "11"), ("team", "0"), ("round", "6")])
+def test_team_and_round_numbers_are_limited(window, demo_pdf, dialogs, key, text):
+    scan(window, [demo_pdf])
+    window.review.page_list.select(1)
+    box = window.review.panel.header_boxes[key]
+    type_into(box, text)
+    assert box.property("state") == "invalid"
+    window.review.page_list.select(0)
+
+    window.export()
+    assert dialogs.titles("warning") == ["Can't export yet"]
+    assert window.review.page_list.current == 1
+    assert QApplication.focusWidget() is box
+    assert not window.export_path().exists()
+
+
+def test_team_box_only_takes_numbers(window, demo_pdf):
+    scan(window, [demo_pdf])
+    box = window.review.panel.header_boxes["team"]
+    type_into(box, "a1b23")
+    assert box.text() == "12"
