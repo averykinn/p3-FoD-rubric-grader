@@ -28,8 +28,29 @@ from rasterizer import DEFAULT_DPI, rasterize_page
 # scales every page to the template's size anyway.
 MAX_RENDER_SIDE = 3000  # pixels
 
-COLUMNS = ["File", "Page", "Rubric"] + [question.label for question in QUESTIONS] + ["Comments"]
-LABEL_COLUMNS = 3  # File, Page and Rubric name each row
+
+@dataclass(frozen=True)
+class HeaderField:
+    # One of the blank boxes on the line at the top of the rubric. These are
+    # handwritten, so they aren't read from the scan: the review screen shows
+    # a close-up of that line and the person types what's written there.
+    key: str
+    label: str
+    highest: int | None = None  # whole numbers 1..highest, or None for any text
+    max_length: int = 2
+
+
+HEADER_FIELDS: tuple[HeaderField, ...] = (
+    HeaderField("class_time", "Class Time", max_length=30),  # "9", "10 AM", "Noon",  Max char = 30 for consideration of english wording
+    HeaderField("team", "Team #", highest=10), # max team number set to 10
+    HeaderField("round", "Round #", highest=10), # max round set to 10
+)
+HEADER_BY_KEY = {header.key: header for header in HEADER_FIELDS}
+
+
+HEADER_AREA = (15, 30, 570, 72) # The "Class Time / Team # / Presentation Round #" line in PDF, (left, top, right, bottom)
+COLUMNS = ["File", "Page", "Rubric"] + [header.label for header in HEADER_FIELDS] + [question.label for question in QUESTIONS] + ["Comments"]
+LABEL_COLUMNS = 3 + len(HEADER_FIELDS)  # File, Page, Rubric, Class Time, Team # and Round # name each row
 
 QUESTIONS_BY_KEY = {question.key: question for question in QUESTIONS}
 
@@ -51,6 +72,7 @@ class PageResult:
     error: str = ""  # set when the page couldn't be straightened, so nothing was read
     rubric: int = 1  # which rubric on the page
     rubrics_on_page: int = 1
+    header: dict[str, str] = field(default_factory=dict)  # Class Time, Team #, Round # as typed in, by HEADER_FIELDS key
 
     @property
     def where(self) -> str:
@@ -108,6 +130,14 @@ def scan_page(image: np.ndarray, source: Path, page_number: int, template: Templ
     return results
 
 
+def header_strip(aligned: np.ndarray, dpi: int = DEFAULT_DPI) -> np.ndarray:
+    # The handwritten "Class Time / Team # / Round #" line cut out of a
+    # straightened rubric, so the review screen can show it up close.
+    scale = dpi / 72
+    left, top, right, bottom = (int(round(v * scale)) for v in HEADER_AREA)
+    return aligned[top:bottom, left:right]
+
+
 def _unread(source: Path, page_number: int, error: Exception) -> PageResult: # the same error used before, but now it is a function because it will be reused if there are multiple messed up rubrics on a page.
     message = str(error) if isinstance(error, AlignmentError) else f"{type(error).__name__}: {error}"
     answers = {question.key: "" for question in QUESTIONS}
@@ -121,10 +151,22 @@ def check_answer(key: str, text: str) -> str:
     text = text.strip()
     if not text:
         return ""
+    if key in HEADER_BY_KEY:
+        header = HEADER_BY_KEY[key]
+        if header.highest is None: # Class time case, can be written any way ("9", "10 AM", "Noon")
+            return ""
+        if not text.isdigit() or not 1 <= int(text) <= header.highest: # Team # and Round # case, must be a whole number from 1 to the max of that range
+            return f"Enter a whole number from 1 to {header.highest}."
+        return ""
     highest = QUESTIONS_BY_KEY[key].max_score
     if not text.isdigit() or int(text) > highest:
         return f"Enter a whole number from 0 to {highest}."
     return ""
+
+
+def missing_header(page: PageResult) -> list[str]:
+    # Labels of the header blanks that haven't been typed in yet.
+    return [header.label for header in HEADER_FIELDS if not page.header.get(header.key, "").strip()]
 
 
 def write_xlsx(pages: Iterable[PageResult], xlsx_path: str | Path) -> None:
@@ -136,10 +178,14 @@ def write_xlsx(pages: Iterable[PageResult], xlsx_path: str | Path) -> None:
     sheet.title = "Grades"
     sheet.append(COLUMNS)
     for page in pages:
+        header = [_score_value(page.header.get(field.key, "")) for field in HEADER_FIELDS]
         scores = [_score_value(page.answers.get(question.key, "")) for question in QUESTIONS]
-        sheet.append([page.source.name, page.page_number, page.rubric, *scores, page.comments.strip() or None]) # Rubric number is now in the excel
+        sheet.append([page.source.name, page.page_number, page.rubric, *header, *scores, page.comments.strip() or None]) # Rubric number is now in the excel
         # A comment like "= needs work" would otherwise be saved as a formula.
         sheet.cell(sheet.max_row, len(COLUMNS)).data_type = "s"
+        for column, value in enumerate(header, start=4):  # same for a class time like "=9"
+            if isinstance(value, str):
+                sheet.cell(sheet.max_row, column).data_type = "s"
 
     for cell in sheet[1]:
         cell.font = Font(bold=True)
@@ -157,7 +203,7 @@ def write_xlsx(pages: Iterable[PageResult], xlsx_path: str | Path) -> None:
         row[-1].alignment = Alignment(vertical="top", wrap_text=True)
 
     file_width = max([len(COLUMNS[0])] + [len(str(cell.value)) for cell in sheet["A"][1:]])
-    widths = [min(file_width + 2, 50), 8, 8] + [max(len(question.label) + 2, 8) for question in QUESTIONS] + [60] # widths for excel columns
+    widths = [min(file_width + 2, 50), 8, 8] + [max(len(header.label) + 2, 9) for header in HEADER_FIELDS] + [max(len(question.label) + 2, 8) for question in QUESTIONS] + [60] # widths for excel columns
     for index, width in enumerate(widths, 1):
         sheet.column_dimensions[get_column_letter(index)].width = width
     sheet.freeze_panes = sheet.cell(2, LABEL_COLUMNS + 1)
