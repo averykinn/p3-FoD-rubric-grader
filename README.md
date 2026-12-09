@@ -20,12 +20,13 @@ py -m venv .venv
 2. **Review screen:** the pages are listed on the left. Click one to see its scores
    on the right, and type over any that are wrong. Yellow boxes are ones the reader
    wasn't sure about (hover for why); press Enter to keep a yellow box's value.
-   **Class Time, Team # and Round #** are handwritten, so they aren't read
-   automatically: a close-up of the rubric's top line is shown above their boxes,
-   and you type in what's written there. Team # must be 1-10 and Round # 0-5;
-   Class Time can be anything ("9", "10 AM", "Noon"). These boxes stay yellow
-   until they're filled in with a valid value, and an out-of-range number blocks
-   the export.
+   **Class Time, Team # and Round #** are read from the handwriting at the top of
+   the rubric and shown under a close-up of that line. A box the reader wasn't sure
+   about is yellow (hover for why: a digit that could be another one, writing that
+   isn't a number, a number out of range...); press Enter to keep it or type the
+   right value. Empty boxes stay yellow until they're filled in. Team # and Round #
+   must be 1-10, and an out-of-range number turns red and blocks the export;
+   Class Time can be anything ("9", "10 AM", "Noon").
    Ctrl+PageDown / Ctrl+PageUp move to the next / previous page. If a page couldn't
    be lined up with the rubric, its topic boxes stay yellow until you type the
    scores in from the paper.
@@ -47,6 +48,17 @@ The "Underachieved (score = 0-4)" column only has four bubbles, which are read a
 - `grader.py` knows where every bubble is on the blank rubric, measures how dark
   each one is on the straightened page, and notes anything doubtful (nothing
   filled in, a faint mark, two bubbles filled in).
+- `header_reader.py` reads the handwritten Class Time, Team # and Round #. Like
+  `grader.py` it works on the straightened page: it takes away the printed form
+  (using the blank rubric) to leave just the handwriting in each blank, splits that
+  into characters, and hands each one to `digit_reader.py`.
+- `digit_reader.py` recognises a handwritten digit from its shape, with no trained
+  model: it measures the character's loops, stroke ends and strokes (with OpenCV),
+  and checks them against a list of rules for each digit ("one loop, in the lower
+  half, with one stroke going up from it" is a 6). A digit is only read as sure when
+  it passes every rule for exactly one digit; otherwise the box gets a note.
+  Writing that sits on the printed line or runs into the printed words is noted
+  too, because part of it can't be told apart from the print.
 - `pipeline.py` ties those together for whole PDFs and writes the Excel file.
 - `app.py` is the window: the upload and review screens.
 
@@ -69,5 +81,7 @@ drawn on it.
 .venv\Scripts\python -m pytest tests
 ```
 
-`tests/fixtures/real_photo.jpg` is a phone photo of a real filled-in rubric; the
-other tests use fake scans made from the blank rubric (see `tests/fakes.py`).
+`tests/fixtures/real_photo.jpg` is a phone photo of a real filled-in rubric, and
+`tests/fixtures/handwritten_headers.png` is the top line of four real rubrics with
+the Class Time, Team # and Round # written in by hand; the other tests use fake
+scans made from the blank rubric (see `tests/fakes.py`).

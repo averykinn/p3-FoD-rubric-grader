@@ -4,8 +4,8 @@
 #    "Upload PDF(s)". Every page is straightened and its bubbles are read.
 # 2. Review screen: the pages are listed on the left. Click one to see the
 #    scores read from it on the right, and type over any that are wrong.
-#    Class Time, Team # and Round # are handwritten, so they need to be manually
-#    typed in from a screenshot provided at the top of the Review section.
+#    The handwritten Class Time, Team # and Round # are read too, and shown
+#    under a close-up of that line so they're easy to check.
 #    Yellow boxes are ones the reader wasn't sure about (hover for why).
 # 3. "Export to Excel" saves every page's scores to the export destination.
 #
@@ -67,6 +67,8 @@ ERROR_RED = "#C62828"
 # batch of scans doesn't fill up memory.
 PREVIEW_MAX_SIDE = 2000
 PIXMAP_CACHE_KB = 200 * 1024
+
+HEADER_HINT = "Class Time, Team # and Round # are read from the handwriting below. Check them, and type over any that are wrong."
 
 STYLE = f"""
 QMainWindow, #uploadScreen, #pageList, #pageListInner {{ background: white; }}
@@ -615,7 +617,7 @@ class ReviewPanel(QFrame):
         self.hint.hide()
         self.header_picture = HeaderPicture()
         self.header_picture.hide()
-        self.header_hint = QLabel("Type in the following information for group identification:", objectName="headerHint", wordWrap=True)
+        self.header_hint = QLabel(HEADER_HINT, objectName="headerHint", wordWrap=True)
 
         # One grid for all the score boxes so they line up. The outer columns
         # stretch to keep the labels and boxes centred; the rules span all four.
@@ -629,7 +631,7 @@ class ReviewPanel(QFrame):
             label = QLabel(f"{blank.label}:", objectName="fieldLabel")
             box = HeaderBox(blank.key, blank.max_length, numbers_only=blank.highest is not None)
             box.textEdited.connect(lambda text, key=blank.key: self._header_edited(key, text))
-            box.returnPressed.connect(lambda key=blank.key: self.header_boxes[key].focusNextChild())
+            box.returnPressed.connect(lambda key=blank.key: self._box_accepted(key))
             if blank.highest is not None:
                 box.setToolTip(f"1 to {blank.highest}")
             label.setBuddy(box)
@@ -709,9 +711,7 @@ class ReviewPanel(QFrame):
         self.loading = True
         self.header_picture.set_jpeg(header_jpeg)
         self.header_hint.setText(
-            "Type in the class time, team number, and round number. If not clear, view the top of the rubric on the left."
-            if header_jpeg or page is None
-            else "Type in what's written at the top of the rubric (see the page on the left):"
+            HEADER_HINT if header_jpeg or page is None else "Type in what's written at the top of the rubric (see the page on the left):"
         )
         for key, box in self.header_boxes.items():
             box.setText(page.header.get(key, "") if page else "")
@@ -736,14 +736,19 @@ class ReviewPanel(QFrame):
         if self.page is None:
             return
         self.page.header[key] = text
+        self.page.notes.pop(key, None)  # the person has looked at it
         self._restyle_header(key)
+        self._update_hint()
         self.edited.emit()
 
     def _restyle_header(self, key: str) -> None:
         box = self.header_boxes[key]
         problem = check_answer(key, box.text())
+        note = self.page.notes.get(key) if self.page else None
         if problem:
-            box.set_state("check", problem) # If invalid, show the reason in the tooltip
+            box.set_state("invalid", f"{note}\n{problem}" if note else problem)  # export waits until it's fixed
+        elif note:
+            box.set_state("check", f"{note}\nPress Enter to keep this value, or type the right one.")
         elif not box.text().strip():
             box.set_state("check", "Fill in what's written at the top of the rubric.")
         else:
@@ -752,12 +757,15 @@ class ReviewPanel(QFrame):
     def _box_accepted(self, key: str) -> None:
         # Enter keeps a yellow box's value and moves on to the next box.
         if self.page is not None and self.page.notes.pop(key, None) is not None:
-            self._restyle(key)
+            if key in self.header_boxes:
+                self._restyle_header(key)
+            else:
+                self._restyle(key)
             self._update_hint()
             self.edited.emit()
         # Moving on from the box itself (not the panel) goes through the
         # scroll area, which scrolls the next box into view, just like Tab.
-        self.boxes[key].focusNextChild()
+        (self.header_boxes.get(key) or self.boxes[key]).focusNextChild()
 
     def focus_box(self, key: str) -> None:
         box = self.header_boxes.get(key) or self.boxes[key]
@@ -956,7 +964,7 @@ class MainWindow(QMainWindow):
 
         # Yellow boxes include the topic scores of pages that couldn't be read.
         to_check = sum(len(page.notes) for page in self.pages)
-        # Class Time, Team # and Round # are typed in by hand, so point out any that were missed.
+        # Point out any Class Time, Team # or Round # left blank (nothing written, or nothing readable).
         unlabelled = sum(1 for page in self.pages if missing_header(page))
         problems = []
         if to_check:

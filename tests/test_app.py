@@ -394,6 +394,48 @@ def test_header_is_typed_in_and_exported(window, demo_pdf, dialogs):
     assert rows[1]["Team #"] is None
 
 
+def test_header_is_read_from_the_scan(window, template, tmp_path):
+    page = fakes.filled_page(template, GOOD)
+    for key, text in (("class_time", "1"), ("team", "10"), ("round", "9")):
+        fakes.write_header(page, key, text)
+    scan(window, [fakes.save_pdf([fakes.tilt(page, 2)], tmp_path / "header.pdf")])
+    boxes = window.review.panel.header_boxes
+    assert {key: box.text() for key, box in boxes.items()} == {"class_time": "1", "team": "10", "round": "9"}
+    assert [box.property("state") for box in boxes.values()] == [""] * 3
+
+
+def test_unsure_header_is_yellow_until_checked(window, demo_pdf, monkeypatch):
+    import pipeline
+    from header_reader import HeaderReading
+
+    readings = {"class_time": HeaderReading("9"), "team": HeaderReading("4", "This looks most like a 4, but not clearly."), "round": HeaderReading("")}
+    monkeypatch.setattr(pipeline, "read_header", lambda image, template, dpi: readings)
+    scan(window, [demo_pdf])
+    panel = window.review.panel
+    page = window.pages[0]
+    card = window.review.page_list.cards[0]
+    team = panel.header_boxes["team"]
+    assert team.text() == "4" and team.property("state") == "check"
+    assert "most like a 4" in team.toolTip()
+    assert panel.header_boxes["class_time"].property("state") == ""
+    assert panel.header_boxes["round"].property("state") == "check"  # blank: fill it in
+    assert card.status()[0] == "1 to check"
+    assert panel.hint.isVisible()
+
+    team.setFocus()
+    QTest.keyClick(team, Qt.Key.Key_Return)  # keep the 4
+    assert page.header["team"] == "4" and page.notes == {}
+    assert team.property("state") == ""
+    assert card.status()[0] == ""
+    assert QApplication.focusWidget() is panel.header_boxes["round"]
+
+    # Typing over an unsure value counts as checking it too.
+    window.review.page_list.select(1)
+    type_into(panel.header_boxes["team"], "7")
+    assert window.pages[1].header["team"] == "7" and "team" not in window.pages[1].notes
+    assert panel.header_boxes["team"].property("state") == ""
+
+
 @pytest.mark.parametrize("key, text", [("team", "11"), ("team", "0"), ("round", "6")])
 def test_team_and_round_numbers_are_limited(window, demo_pdf, dialogs, key, text):
     scan(window, [demo_pdf])
