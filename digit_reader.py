@@ -80,6 +80,7 @@ class Shape:
         return self.ink.shape[1] / self.ink.shape[0]
 
     def rows(self, top: float, bottom: float) -> np.ndarray:
+        # The rows of ink from top to bottom (fractions of the height), always at least one.
         height = self.ink.shape[0]
         first = min(max(int(top * height), 0), height - 1)
         return self.ink[first : max(int(round(bottom * height)), first + 1)]
@@ -218,16 +219,23 @@ def read_digit(mask: np.ndarray) -> DigitGuess:
     shape = measure(mask)
     if shape is None:
         return DigitGuess(None, doubt="There's nothing here to read.")
+
+    # Score every digit: the share of its checks this shape passes (1 = all of them).
     scores = {digit: _score(shape, checks) for digit, checks in DIGITS.items()}
     passed = [digit for digit, score in scores.items() if score == 1]
     ranked = sorted(scores, key=lambda digit: scores[digit], reverse=True)
     best, runner_up = ranked[0], ranked[1]
+
+    # Sure only when exactly one digit passes every check.
     if len(passed) == 1:
         return DigitGuess(passed[0], sure=True)
+    # Even the best digit fails most of its checks: probably not a digit at all.
     if scores[best] < MIN_SCORE:
         return DigitGuess(None, doubt="This doesn't look like a digit.")
+    # Two digits fit equally well, so name both.
     if len(passed) > 1 or scores[runner_up] == scores[best]:
         return DigitGuess(best, doubt=f"This could be {_a(best)} or {_a(runner_up)}.")
+    # One digit fits best, but it still failed a check.
     return DigitGuess(best, doubt=f"This looks most like {_a(best)}, but not clearly.")
 
 
@@ -236,42 +244,60 @@ def read_digit(mask: np.ndarray) -> DigitGuess:
 def _a(digit: int) -> str:
     return f"an {digit}" if digit == 8 else f"a {digit}"
 
+# measure works in steps:
+# 1. crops the numbers into a 48px size, so that each character is measure in the same proportions
+# 2. uses _thin and _prune to reduce each number to a single-pixel thickness
+# 3. looks for loops with _loops and _filled_loops
 
 def measure(mask: np.ndarray) -> Shape | None:
     # Scale the character to HEIGHT pixels tall and measure its loops and stroke ends.
     ys, xs = np.nonzero(mask)
     if len(ys) == 0:
-        return None
+        return None  # no ink at all
+
+    # Crop tight around the ink, then scale to HEIGHT pixels tall, keeping its shape.
     crop = mask[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1].astype(np.float32)
     height, width = crop.shape
     new_width = max(1, round(width * HEIGHT / height))
-    shrink = cv2.INTER_AREA if height > HEIGHT else cv2.INTER_LINEAR
+    shrink = cv2.INTER_AREA if height > HEIGHT else cv2.INTER_LINEAR  # each suits shrinking / enlarging
     ink = cv2.resize(crop, (new_width, HEIGHT), interpolation=shrink) >= 0.5
+
     # Close pinholes and hairline gaps, as pencil leaves them.
     ink = cv2.morphologyEx(np.pad(ink, 2).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)) > 0
+    # Crop again, since the padding added a border.
     ys, xs = np.nonzero(ink)
     if len(ys) == 0:
         return None
     ink = ink[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1]
 
+    # Strokes as one-pixel lines, without the short spurs left by pen wobble.
     skeleton = _prune(_thin(ink), max(2, round(SPUR * HEIGHT)))
+    # Closed loops, and loops filled in solid with the pen.
     loops = _loops(ink)
     filled, solid = _filled_loops(ink, skeleton, loops)
+    # Where strokes end, skipping "ends" inside a filled-in loop (they're just its blob).
     ends = [(x, y) for x, y, inside_solid in _ends(skeleton, solid) if not inside_solid]
+
     # Bridge gaps up to GAP of the height to find loops that were almost closed.
-    gap = max(3, round(GAP * HEIGHT)) | 1
+    gap = max(3, round(GAP * HEIGHT)) | 1  # | 1 makes it odd, as a kernel size needs to be
     bridged = cv2.morphologyEx(np.pad(ink, gap).astype(np.uint8), cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (gap, gap)))
+    # Keep only the new ones: loops already found above turn up again here.
     near = [loop for loop in _loops(bridged[gap:-gap, gap:-gap] > 0) if not any(_overlap(loop, other) for other in loops + filled)]
+
+    # Usual pen width: twice the distance from the middle of a stroke to its edge.
     depth = cv2.distanceTransform(np.pad(ink, 1).astype(np.uint8), cv2.DIST_L2, 5)[1:-1, 1:-1]
     stroke = 2 * float(np.median(depth[skeleton])) if skeleton.any() else 1.0
+
+    # Separate pieces of ink, ignoring specks under 5% of it (a 1 is one piece).
     count, _, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
     pieces = sum(1 for area in stats[1:count, cv2.CC_STAT_AREA] if area >= 0.05 * ink.sum())
     return Shape(ink, sorted(loops + filled, key=lambda loop: loop.top), ends, near, max(stroke, 1.0), pieces)
 
 
 def _score(shape: Shape, checks: list[tuple[str, Check]]) -> float:
+    # The share of one digit's checks that the shape passes, from 0 to 1.
     passed = 0
-    for _, check in checks:
+    for _, check in checks:  # the description is only for people reading DIGITS
         try:
             passed += bool(check(shape))
         except IndexError:  # a check about a loop, on a character without one
@@ -288,42 +314,47 @@ def _one_stroke(shape: Shape) -> bool:
     # free lower down, in the top half. (A 4's left stroke instead joins the
     # upright through a bar lower down, and a 9 left open curves back.)
     if shape.pieces > 1:
-        return False
+        return False  # a 1 is written in one go
     if shape.aspect < 0.3:
-        return True
+        return True  # so narrow it can only be a plain upright line
     height = shape.ink.shape[0]
-    edges, widths, flag = [], [], []
+    edges, widths, flag = [], [], []  # per row: the upright's right edge, its width, and where the flag is
+    # Rows from 10% to 80% down: below the very top, above any foot.
     for number in range(int(0.1 * height), int(0.8 * height)):
         runs = _runs(shape.ink[number])
         if not runs or len(runs) > 2 or (len(runs) == 2 and number > 0.55 * height):
             return False  # a gap, or more beside the upright than a flag
-        start, end = runs[-1]
+        start, end = runs[-1]  # the right-most stroke is the upright
         if len(runs) == 2:
-            flag.append((runs[0][0] + runs[0][1]) / 2)
+            flag.append((runs[0][0] + runs[0][1]) / 2)  # the left stroke is the flag: note its middle
         elif flag and end - start > 0.25 * height:
             return False  # something joins the upright below the flag: a 4's bar
         edges.append(end)
         widths.append(end - start)
+    # Going down, a flag moves away from the upright (to the left), never back towards it.
     if any(lower > upper + 1 for upper, lower in zip(flag, flag[1:])):
         return False  # the "flag" curves back towards the upright
+    # Fit a straight line to the right edge: it may lean a little, but not bend.
     rows = np.arange(len(edges))
     slant, offset = np.polyfit(rows, edges, 1)
-    wobble = np.abs(np.polyval([slant, offset], rows) - edges).max()
+    wobble = np.abs(np.polyval([slant, offset], rows) - edges).max()  # furthest the edge strays from that line
     return abs(slant) <= 0.45 and wobble <= 0.06 * height and float(np.median(widths)) <= 0.25 * height
 
 
 def _loops(ink: np.ndarray) -> list[Loop]:
     # Holes enclosed by the strokes.
-    padded = np.pad(ink, 1).astype(np.uint8)
+    padded = np.pad(ink, 1).astype(np.uint8)  # a blank border, so ink touching the edge still has an outline
+    # RETR_CCOMP gives two levels of outline: the ink's outer edges, and the holes inside them.
     contours, hierarchy = cv2.findContours(padded, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
     loops = []
     for contour, (_, _, _, parent) in zip(contours, hierarchy[0] if hierarchy is not None else []):
         if parent < 0:
             continue  # an outline, not a hole
+        # Fill the hole's outline in, and keep only the paper inside it.
         inside = np.zeros_like(padded)
         cv2.drawContours(inside, [contour], -1, 1, -1)
         hole = ((inside > 0) & (padded == 0))[1:-1, 1:-1]
-        if hole.sum() >= MIN_LOOP * HEIGHT * HEIGHT:
+        if hole.sum() >= MIN_LOOP * HEIGHT * HEIGHT:  # smaller ones are pinholes in the ink
             loops.append(_loop(hole, ink.shape))
     return loops
 
@@ -332,20 +363,23 @@ def _filled_loops(ink: np.ndarray, skeleton: np.ndarray, loops: list[Loop]) -> t
     # Loops filled in solid with the pen: parts at least FILLED times as thick
     # as the character's usual stroke. Returns them and where they are.
     solid = np.zeros(ink.shape, bool)
+    # depth: how far each ink pixel is from the nearest paper. Thick parts are deep.
     depth = cv2.distanceTransform(np.pad(ink, 1).astype(np.uint8), cv2.DIST_L2, 5)[1:-1, 1:-1]
     if not skeleton.any():
         return [], solid
     usual = float(np.median(depth[skeleton]))  # half the usual stroke width
+    # The cores of unusually thick parts; each separate core is one candidate.
     core = (depth >= max(FILLED * usual, 2.5)).astype(np.uint8)
     count, labels = cv2.connectedComponents(core, connectivity=8)
     found = []
     for label in range(1, count):
         part = labels == label
+        # Grow the core back out by its depth to get the whole thick region.
         radius = int(np.ceil(depth[part].max()))
         disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
         region = (cv2.dilate(part.astype(np.uint8), disk) > 0) & ink
         if region.sum() < MIN_FILLED_LOOP * HEIGHT * HEIGHT:
-            continue
+            continue  # too little ink to be a loop
         ys, xs = np.nonzero(region)
         if min(np.ptp(ys), np.ptp(xs)) + 1 < FILLED_SIZE * HEIGHT:
             continue  # a thick corner where two strokes meet (a 1's flag), not a filled-in loop
@@ -353,36 +387,39 @@ def _filled_loops(ink: np.ndarray, skeleton: np.ndarray, loops: list[Loop]) -> t
         if any(_overlap(loop, other) for other in loops):
             continue  # the thick ring around an open loop already found
         found.append(loop)
-        solid |= region
+        solid |= region  # remembered so stroke ends inside it can be ignored
     return found, solid
 
-
+# Decides whether or not two loops are overlapping, so that a loop isn't counted twice. 
+# Works in the case of an 8, where two 
 def _overlap(a: Loop, b: Loop) -> bool:
     return a.left < b.right and b.left < a.right and a.top < b.bottom and b.top < a.bottom
 
 
 def _loop(area: np.ndarray, size: tuple[int, int]) -> Loop:
+    # Describe a loop's pixels as a Loop, with positions as fractions of the character's size.
     height, width = size
     ys, xs = np.nonzero(area)
-    widths = area[ys.min() : ys.max() + 1].sum(axis=1)
-    quarter = max(1, len(widths) // 4)
+    widths = area[ys.min() : ys.max() + 1].sum(axis=1)  # how wide the loop is in each of its rows
+    quarter = max(1, len(widths) // 4)  # rows in its top quarter (at least one)
     return Loop(
         top=ys.min() / height,
         bottom=(ys.max() + 1) / height,
         left=xs.min() / width,
         right=(xs.max() + 1) / width,
-        widest=float(np.argmax(widths) / max(len(widths) - 1, 1)),
-        pointed=float(widths[:quarter].mean() / widths.max()),
+        widest=float(np.argmax(widths) / max(len(widths) - 1, 1)),  # 0 = widest at its top, 1 = at its bottom
+        pointed=float(widths[:quarter].mean() / widths.max()),  # a narrow top (a 4's triangle) is low
     )
 
 
 def _ends(skeleton: np.ndarray, solid: np.ndarray) -> list[tuple[float, float, bool]]:
     # Stroke ends (x, y) as fractions, and whether each is inside a filled-in loop.
-    ends = _neighbours(skeleton)[1] & skeleton
+    ends = _neighbours(skeleton)[1] & skeleton  # line pixels that are the end of a line
+    # Neighbouring end pixels are one end, at their centre.
     count, _, _, centres = cv2.connectedComponentsWithStats(ends.astype(np.uint8), connectivity=8)
     height, width = skeleton.shape
     result = []
-    for x, y in centres[1:count]:
+    for x, y in centres[1:count]:  # label 0 is the background
         inside = bool(solid[int(round(y)), int(round(x))])
         result.append((float(x / max(width - 1, 1)), float(y / max(height - 1, 1)), inside))
     return result
@@ -391,36 +428,44 @@ def _ends(skeleton: np.ndarray, solid: np.ndarray) -> list[tuple[float, float, b
 def _thin(ink: np.ndarray) -> np.ndarray:
     # Zhang-Suen thinning: peel pixels off the outside of the strokes until
     # each is a line one pixel wide, without breaking or shortening it.
-    image = np.pad(ink, 1).astype(np.uint8)
+    image = np.pad(ink, 1).astype(np.uint8)  # a blank border so every pixel has 8 neighbours
     while True:
         changed = False
+        # Two half-steps, peeling from opposite sides, so lines end up centred in the stroke.
         for step in (0, 1):
+            # The neighbours, clockwise from the one above (p2) to the one above-left (p9).
             p2, p3, p4, p5, p6, p7, p8, p9 = _around(image)
             count = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9
             ring = [p2, p3, p4, p5, p6, p7, p8, p9, p2]
             crossings = sum(((a == 0) & (b == 1)).astype(np.uint8) for a, b in zip(ring, ring[1:]))
+            # Safe to peel: on the stroke's edge (2-6 neighbours), and its neighbours
+            # form one unbroken arc, so removing it can't split the line in two.
             peel = (image[1:-1, 1:-1] == 1) & (count >= 2) & (count <= 6) & (crossings == 1)
             if step == 0:
-                peel &= (p2 * p4 * p6 == 0) & (p4 * p6 * p8 == 0)
+                peel &= (p2 * p4 * p6 == 0) & (p4 * p6 * p8 == 0)  # on the bottom or right edge
             else:
-                peel &= (p2 * p4 * p8 == 0) & (p2 * p6 * p8 == 0)
+                peel &= (p2 * p4 * p8 == 0) & (p2 * p6 * p8 == 0)  # on the top or left edge
             if peel.any():
                 image[1:-1, 1:-1][peel] = 0
                 changed = True
-        if not changed:
+        if not changed:  # nothing left to peel: every stroke is one pixel wide
             return image[1:-1, 1:-1].astype(bool)
 
 
 def _prune(skeleton: np.ndarray, length: int) -> np.ndarray:
     # Remove branches shorter than `length`: trim every stroke end back by
     # that much, then grow the ends that are left back along the strokes.
+    # Trim: remove the end pixel of every line (and lone dots), one pixel at a time.
+    # Short spurs disappear completely; real strokes just get shorter.
     trimmed = skeleton.copy()
     for _ in range(length):
         count, ends = _neighbours(trimmed)
         tips = trimmed & (ends | (count == 0))
         if not tips.any():
-            break
+            break  # nothing left with an end, such as a closed loop
         trimmed &= ~tips
+    # Grow: from the ends that survived, put the trimmed pixels back along the
+    # original lines. Spurs that vanished have no end left to grow from.
     grown = trimmed & _neighbours(trimmed)[1]
     for _ in range(length):
         grown = (cv2.dilate(grown.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & skeleton
@@ -433,6 +478,8 @@ def _neighbours(skeleton: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     image = np.pad(skeleton, 1).astype(np.uint8)
     around = _around(image)
     count = sum(around)
+    # Walk once round the 8 neighbours (back to the first) counting paper-to-ink steps:
+    # 1 means the neighbours are one arc, so the line only leaves this pixel one way.
     ring = list(around) + [around[0]]
     crossings = sum(((a == 0) & (b == 1)).astype(np.uint8) for a, b in zip(ring, ring[1:]))
     return count, (crossings == 1) & (count >= 1)
@@ -440,6 +487,7 @@ def _neighbours(skeleton: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 def _around(image: np.ndarray) -> tuple[np.ndarray, ...]:
     # The 8 neighbours of every inner pixel, clockwise from the one above.
+    # Each is the image shifted one pixel, so all pixels are handled at once.
     return (
         image[:-2, 1:-1], image[:-2, 2:], image[1:-1, 2:], image[2:, 2:],
         image[2:, 1:-1], image[2:, :-2], image[1:-1, :-2], image[:-2, :-2],
@@ -448,5 +496,7 @@ def _around(image: np.ndarray) -> tuple[np.ndarray, ...]:
 
 def _runs(line: np.ndarray) -> list[tuple[int, int]]:
     # The stretches of ink along one row or column, as (start, end) pairs.
+    # Pad with paper at both ends, then mark where paper turns to ink (+1) and ink to paper (-1).
     edges = np.diff(np.concatenate([[0], line.astype(np.int8), [0]]))
+    # end is one past the last inked pixel, so end - start is the stretch's length.
     return list(zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)))
