@@ -231,6 +231,8 @@ def read_digit(mask: np.ndarray) -> DigitGuess:
     return DigitGuess(best, doubt=f"This looks most like {_a(best)}, but not clearly.")
 
 
+# If the digit is an 8, returns "an 8", if is a 5, then returns "a 5"
+# Used in hovering over the yellow boxes, when an error or low confidence is given.
 def _a(digit: int) -> str:
     return f"an {digit}" if digit == 8 else f"a {digit}"
 
