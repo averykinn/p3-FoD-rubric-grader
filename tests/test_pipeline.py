@@ -21,6 +21,7 @@ from pipeline import (  # noqa: E402
     get_template,
     header_strip,
     missing_header,
+    scan_page,
     scan_pdf,
     write_xlsx,
 )
@@ -83,6 +84,24 @@ def test_one_bad_page_doesnt_stop_the_rest(tmp_path, template, monkeypatch):
     assert [bool(result.error) for result in results] == [False, True, False]
     assert "LinAlgError" in results[1].error
     assert results[2].answers == EXPECTED_TEXT
+
+
+def test_scan_page_reads_the_header(template):
+    page = fakes.filled_page(template, ANSWERS)
+    for key, text in (("class_time", "11"), ("team", "6"), ("round", "3")):
+        fakes.write_header(page, key, text)
+    [(result, _)] = scan_page(fakes.tilt(page, -2), Path("a.pdf"), 1, template)
+    assert result.header == {"class_time": "11", "team": "6", "round": "3"}
+    assert result.answers == EXPECTED_TEXT
+    assert result.notes == {}
+
+
+def test_unsure_header_gets_a_note(template):
+    page = fakes.filled_page(template, ANSWERS)
+    fakes.write_header(page, "team", "12")
+    [(result, _)] = scan_page(page, Path("a.pdf"), 1, template)
+    assert result.header == {"class_time": "", "team": "12", "round": ""}
+    assert set(result.notes) == {"team"}  # blank ones get no note: the review screen asks for them anyway
 
 
 def test_huge_pages_are_rendered_smaller(tmp_path, template):

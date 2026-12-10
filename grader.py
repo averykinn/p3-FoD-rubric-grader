@@ -113,8 +113,8 @@ def read_page(aligned: np.ndarray, template: Template, dpi: int = DEFAULT_DPI) -
     if gray.shape != template.gray.shape:
         raise ValueError("The page must be straightened to the template's size first (see aligner.align).")
     scale = dpi / 72
-    ink = _ink(gray, scale)
-    blank_ink = _ink(template.gray, scale)
+    ink = measure_ink(gray, scale)
+    blank_ink = measure_ink(template.gray, scale)
     readings = {}
     for question in QUESTIONS:
         printed = np.array(question.centres, dtype=np.float64) * scale
@@ -176,7 +176,7 @@ def _snap_row(gray: np.ndarray, blank: np.ndarray, centres: np.ndarray, scale: f
     return centres + [dx - search, dy - search]
 
 
-def _ink(gray: np.ndarray, scale: float) -> np.ndarray:
+def measure_ink(gray: np.ndarray, scale: float) -> np.ndarray:
     # How dark each pixel is compared with the paper around it: 0 = paper,
     # 1 = black. The paper's brightness is estimated everywhere by wiping out
     # every mark smaller than PAPER_WINDOW (a morphological closing, done at

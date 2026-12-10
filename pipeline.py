@@ -21,6 +21,7 @@ from openpyxl.utils import get_column_letter
 
 from aligner import AlignmentError, Template, align_all, load_template
 from grader import QUESTIONS, read_page
+from header_reader import HEADER_FIELDS, read_header
 from rasterizer import DEFAULT_DPI, rasterize_page
 
 # Phone photos saved as PDF can have enormous pages (a 72 dpi photo of a
@@ -28,23 +29,8 @@ from rasterizer import DEFAULT_DPI, rasterize_page
 # scales every page to the template's size anyway.
 MAX_RENDER_SIDE = 3000  # pixels
 
-
-@dataclass(frozen=True)
-class HeaderField:
-    # One of the blank boxes on the line at the top of the rubric. These are
-    # handwritten, so they aren't read from the scan: the review screen shows
-    # a close-up of that line and the person types what's written there.
-    key: str
-    label: str
-    highest: int | None = None  # whole numbers 1..highest, or None for any text
-    max_length: int = 2
-
-
-HEADER_FIELDS: tuple[HeaderField, ...] = (
-    HeaderField("class_time", "Class Time", max_length=30),  # "9", "10 AM", "Noon",  Max char = 30 for consideration of english wording
-    HeaderField("team", "Team #", highest=10), # max team number set to 10
-    HeaderField("round", "Round #", highest=10), # max round set to 10
-)
+# The handwritten Class Time, Team # and Round # blanks are read by
+# header_reader.py; their labels and limits live there in HEADER_FIELDS.
 HEADER_BY_KEY = {header.key: header for header in HEADER_FIELDS}
 
 
@@ -72,7 +58,7 @@ class PageResult:
     error: str = ""  # set when the page couldn't be straightened, so nothing was read
     rubric: int = 1  # which rubric on the page
     rubrics_on_page: int = 1
-    header: dict[str, str] = field(default_factory=dict)  # Class Time, Team #, Round # as typed in, by HEADER_FIELDS key
+    header: dict[str, str] = field(default_factory=dict)  # Class Time, Team #, Round # as read or typed in, by HEADER_FIELDS key
 
     @property
     def where(self) -> str:
@@ -124,10 +110,22 @@ def scan_page(image: np.ndarray, source: Path, page_number: int, template: Templ
         else:
             answers = {key: "" if reading.value is None else str(reading.value) for key, reading in readings.items()}
             notes = {key: reading.note for key, reading in readings.items() if reading.note}
-            result = PageResult(source, page_number, answers, notes)
+            result = PageResult(source, page_number, answers, notes, header=_read_header(alignment.image, template, notes))
         result.rubric, result.rubrics_on_page = number, len(alignments)
         results.append((result, alignment.image))
     return results
+
+
+def _read_header(aligned: np.ndarray, template: Template, notes: dict[str, str]) -> dict[str, str]:
+    # The handwritten Class Time, Team # and Round #. Anything the reader isn't
+    # sure of gets a note, like an unsure score. A blank that was left empty
+    # gets no note: the review screen asks for every empty blank anyway.
+    try:
+        readings = read_header(aligned, template, DEFAULT_DPI)
+    except Exception:  # the scores were read fine, so the header is just typed in by hand
+        return {}
+    notes.update({key: reading.note for key, reading in readings.items() if reading.note})
+    return {key: reading.text for key, reading in readings.items()}
 
 
 def header_strip(aligned: np.ndarray, dpi: int = DEFAULT_DPI) -> np.ndarray:

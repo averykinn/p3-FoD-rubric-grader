@@ -1,5 +1,6 @@
 # Fake rubric scans for the tests: the blank rubric with bubbles filled in,
-# names written on, and the page tilted the way a scanner or camera would.
+# names and header numbers written on, and the page tilted the way a scanner
+# or camera would.
 
 import sys
 from pathlib import Path
@@ -63,6 +64,59 @@ def write_name(page: np.ndarray, member: int, name: str = "Student", shade: int 
     y = QUESTIONS_BY_KEY[f"member_{member}"].centres[0][1]
     baseline = (round(50 * SCALE), round((y + 6) * SCALE))
     cv2.putText(page, name, baseline, cv2.FONT_HERSHEY_SCRIPT_SIMPLEX, 1.3, (shade, shade, shade), 2, cv2.LINE_AA)
+
+
+def _arc(x: float, y: float, across: float, down: float, start: int, end: int) -> list[tuple[float, float]]:
+    # Points along an oval centred on (x, y), from angle start to end in
+    # degrees (0 = right, 90 = down), in a box 1 wide and 1 tall.
+    points = cv2.ellipse2Poly((0, 0), (1000, 1000), 0, start, end, 10)
+    return [(x + across * px / 1000, y + down * py / 1000) for px, py in points]
+
+
+# Pen strokes for each digit, drawn the way people usually write them, in a
+# box 1 wide and 1 tall with y going down.
+DIGIT_STROKES: dict[str, list[list[tuple[float, float]]]] = {
+    "0": [_arc(0.5, 0.5, 0.48, 0.5, 0, 360)],
+    "1": [[(0.25, 0.2), (0.6, 0.0), (0.55, 1.0)]],
+    "2": [_arc(0.5, 0.28, 0.45, 0.28, 190, 375) + [(0.05, 1.0), (0.95, 1.0)]],
+    "3": [_arc(0.48, 0.25, 0.42, 0.25, 200, 450) + _arc(0.48, 0.74, 0.47, 0.26, 270, 500)],
+    "4": [[(0.7, 0.0), (0.0, 0.65), (1.0, 0.65)], [(0.7, 0.0), (0.7, 1.0)]],
+    "5": [[(0.9, 0.0), (0.15, 0.0), (0.1, 0.45)] + _arc(0.48, 0.69, 0.47, 0.31, 230, 500)],
+    "6": [[(0.8, 0.0), (0.5, 0.1), (0.25, 0.3), (0.08, 0.55)] + _arc(0.5, 0.72, 0.45, 0.28, 180, 540)],
+    "7": [[(0.0, 0.0), (1.0, 0.0), (0.35, 1.0)]],
+    "8": [_arc(0.5, 0.25, 0.38, 0.25, 0, 360), _arc(0.5, 0.75, 0.47, 0.25, 0, 360)],
+    "9": [_arc(0.5, 0.27, 0.45, 0.27, 0, 360), [(0.95, 0.27), (0.9, 1.0)]],
+}
+
+
+def write_digits(page: np.ndarray, left: float, bottom: float, text: str, height: float = 22, pen: int = 3, slant: float = 0.1, shade: int = PEN) -> None:
+    # Handwrite digits with their bottom-left corner at (left, bottom) in PDF
+    # points. height is in points, pen is the line width in pixels (3 px is
+    # about 0.5 mm at 150 dpi) and slant leans the tops to the right.
+    width, gap = 0.6 * height, 0.25 * height
+    for digit in text:
+        if digit == ":":  # two dots, one above the other
+            for y in (0.35, 0.9):
+                centre = (round((left + 0.05 * height) * SCALE), round((bottom - height * (1 - y)) * SCALE))
+                cv2.circle(page, centre, pen, (shade, shade, shade), -1, cv2.LINE_AA)
+            left += 0.1 * height + gap
+            continue
+        for stroke in DIGIT_STROKES[digit]:
+            points = [((left + width * (x + slant * (1 - y))) * SCALE, (bottom - height * (1 - y)) * SCALE) for x, y in stroke]
+            cv2.polylines(page, [np.round(points).astype(np.int32)], False, (shade, shade, shade), pen, cv2.LINE_AA)
+        left += width + gap
+
+
+# Where to write in each header blank: the start of the blank and the
+# bottom of the writing, just above the printed line, in PDF points.
+HEADER_SPOTS = {"class_time": (130, 64), "team": (262, 64), "round": (510, 64)}
+
+
+def write_header(page: np.ndarray, key: str, text: str, lower: float = 0, **style) -> None:
+    # Fill in one of the Class Time, Team # and Round # blanks, e.g. write_header(page, "team", "4").
+    # lower moves the writing down that many points, onto or through the printed line.
+    left, bottom = HEADER_SPOTS[key]
+    write_digits(page, left, bottom + lower, text, **style)
 
 
 def tilt(page: np.ndarray, angle: float, seed: int = 0, background: int = 255) -> np.ndarray:
