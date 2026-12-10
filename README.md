@@ -95,6 +95,8 @@ drawn on it.
 ```
 
 `tests/fixtures/real_photo.jpg` is a phone photo of a real filled-in rubric, and
-`tests/fixtures/handwritten_headers.png` is the top line of four real rubrics with
-the Class Time, Team # and Round # written in by hand; the other tests use fake
-scans made from the blank rubric (see `tests/fakes.py`).
+`tests/fixtures/handwritten_headers.png`, `handwritten_headers_2.png` and
+`handwritten_headers_3.png` are each the
+top line of four real rubrics with the Class Time, Team # and Round # written in by
+hand; the other tests use fake scans made from the blank
+rubric (see `tests/fakes.py`).

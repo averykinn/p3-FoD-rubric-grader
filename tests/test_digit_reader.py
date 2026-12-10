@@ -64,3 +64,18 @@ def test_slashed_zero_isnt_a_sure_eight():
     cv2.line(paper, (xs.max() - 6, ys.min() + 6), (xs.min() + 6, ys.max() - 6), 0, 3, cv2.LINE_AA)
     guess = read_digit(paper < 128)
     assert not (guess.sure and guess.digit == 8)
+
+
+@pytest.mark.parametrize("pen", [2, 3, 4])
+def test_crossed_seven_isnt_a_sure_three(pen):
+    # A 7 with a bar through the middle of its stem crosses the middle three
+    # times, like a 3, but its stem comes down narrow instead of curving round.
+    mask = handwritten("7", height=22, pen=pen, slant=0)
+    paper = np.where(mask, 0, 255).astype(np.uint8)
+    ys, xs = np.nonzero(mask)
+    middle = (ys.min() + ys.max()) // 2
+    stem = xs[ys == middle].mean()
+    width = xs.max() - xs.min()
+    cv2.line(paper, (int(stem - 0.3 * width), middle), (int(stem + 0.3 * width), middle), 0, pen, cv2.LINE_AA)
+    guess = read_digit(paper < 128)
+    assert not (guess.sure and guess.digit == 3)

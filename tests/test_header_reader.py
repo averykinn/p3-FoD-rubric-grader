@@ -107,19 +107,34 @@ def test_writing_into_the_title_is_noted(template):
     assert "printed words" in reading.note
 
 
-def test_real_handwriting(template):
-    # The header lines of four real rubrics, filled in by hand, scanned and
-    # straightened: Class Time, Team # and Round # on each.
-    strips = cv2.imdecode(np.fromfile(FIXTURES / "handwritten_headers.png", np.uint8), cv2.IMREAD_GRAYSCALE)
-    expected = [("9", "9", "6"), ("2", "3", "5"), ("10", "4", "2"), ("3", "1", "4")]
-    unsure = 0
-    for strip, (class_time, team, round_number) in zip(np.split(strips, 4), expected):
+@pytest.mark.parametrize(
+    "fixture, expected, most_wrong, most_unsure",
+    [
+        ("handwritten_headers.png", [("9", "9", "6"), ("2", "3", "5"), ("10", "4", "2"), ("3", "1", "4")], 0, 1),
+        # This writer's 2 in "12" flicks its base far out to the right.
+        ("handwritten_headers_2.png", [("1", "1", "3"), ("11", "3", "5"), ("1", "4", "5"), ("12", "8", "7")], 0, 4),
+        # A 1 with a long flag and a foot, 4s closed at the top and open like a U, and
+        # the printed title sitting a little low over the top right Class Time.
+        ("handwritten_headers_3.png", [("1", "1", "4"), ("3", "6", "2"), ("8", "4", "5"), ("4", "5", "3")], 0, 3),
+    ],
+)
+def test_real_handwriting(template, fixture, expected, most_wrong, most_unsure):
+    # The header lines of four real rubrics per file, filled in by hand, scanned
+    # and straightened: Class Time, Team # and Round # on each.
+    strips = cv2.imdecode(np.fromfile(FIXTURES / fixture, np.uint8), cv2.IMREAD_GRAYSCALE)
+    wrong = unsure = 0
+    for strip, values in zip(np.split(strips, 4), expected):
         page = template.gray.copy()
         page[: strip.shape[0], : strip.shape[1]] = strip
         readings = read_header(page, template)
-        assert texts(readings) == {"class_time": class_time, "team": team, "round": round_number}
-        unsure += len(notes(readings))
-    assert unsure <= 1
+        for key, value in zip(("class_time", "team", "round"), values):
+            reading = readings[key]
+            if reading.text != value:
+                assert reading.note, f"{key} read as {reading.text!r} instead of {value!r} with no note"
+                wrong += 1
+            unsure += bool(reading.note)
+    assert wrong <= most_wrong
+    assert unsure <= most_unsure
 
 
 def test_numbers_out_of_range_are_noted(template):

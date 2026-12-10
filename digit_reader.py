@@ -35,6 +35,7 @@ FILLED = 2.0  # a part at least this many times as thick as the usual stroke is 
 FILLED_SIZE = 0.3  # ...if it's at least this fraction of the height across both ways
 SPUR = 0.12  # stroke ends shorter than this fraction of the height are pen wobble, not strokes
 GAP = 0.15  # a loop left open by less than this fraction of the height is almost closed
+LONG_BASE = 0.25  # a 2's base sticking out past its top by this fraction of the width is left out when checking the top
 MIN_SCORE = 0.5  # below this share of a digit's checks, the character isn't a digit
 
 
@@ -150,20 +151,26 @@ DIGITS: dict[int, list[tuple[str, Check]]] = {
     ],
     2: [
         ("no loop, or a small one at the bottom", lambda s: not s.loops or (len(s.loops) == 1 and s.loops[0].top >= 0.55)),
-        ("starts top left", lambda s: s.end_in(0, 0.5, 0, 0.5)),
+        # The top of a 2 is checked without a base that flicks far out to the right,
+        # which would otherwise leave the top looking like it sits on the left.
+        ("starts top left", lambda s: _above_base(s).end_in(0, 0.5, 0, 0.5)),
         ("ends bottom right", lambda s: s.end_in(0.5, 1, 0.6, 1)),
         ("a base along the bottom", lambda s: s.longest_across(0.75, 1) >= 0.45),
-        ("curves round on the right at the top", lambda s: s.inked(0.6, 1, 0.1, 0.4) >= 0.6),
-        ("comes down from the right to the left", lambda s: s.ink_centre(0.25, 0.45) - s.ink_centre(0.6, 0.8) >= 0.08),
+        ("curves round on the right at the top", lambda s: _above_base(s).inked(0.6, 1, 0.1, 0.4) >= 0.6),
+        ("comes down from the right to the left",
+         lambda s: (top := _above_base(s)).ink_centre(0.25, 0.45) - top.ink_centre(0.6, 0.8) >= 0.08),
     ],
     3: [
         ("no loop", lambda s: not s.loops),
         ("open on the left in the middle", lambda s: s.inked(0, 0.25, 0.35, 0.65) <= 0.5),
         ("closed on the right", lambda s: s.inked(0.6, 1, 0.1, 0.9) >= 0.65),
         ("three strokes down the middle", lambda s: s.strokes_down(0.4, 0.6) >= 3),
-        ("starts and ends on the left", lambda s: s.end_in(0, 0.5, 0, 0.35) and s.end_in(0, 0.5, 0.65, 1)),
-        ("open on the left low down", lambda s: s.inked(0, 0.3, 0.55, 0.8) <= 0.4),
+        ("starts and ends on the left", lambda s: s.end_in(0, 0.5, 0, 0.35) and s.end_in(0, 0.5, 0.55, 1)),
+        # Open there, unless the ink is just the tail curling back up and ending.
+        ("open on the left low down", lambda s: s.inked(0, 0.3, 0.55, 0.8) <= 0.4 or _tail_curls_up(s)),
         ("a bowl on the right low down, unlike a 7", lambda s: s.inked(0.6, 1, 0.55, 0.8) >= 0.8),
+        # A 3's lower bowl curves across the bottom; a crossed 7's stem comes down narrow.
+        ("curves along the bottom, unlike a crossed 7", lambda s: s.longest_across(0.8, 1) >= 0.4),
     ],
     4: [
         ("no loop, or a triangle at the top (pointed, flat along the bottom)",
@@ -172,14 +179,15 @@ DIGITS: dict[int, list[tuple[str, Check]]] = {
         ("two strokes at the top", lambda s: bool(s.loops) or s.strokes_across(0.05, 0.35) >= 2),
         ("no arc across the top, unlike a 9 left open", lambda s: s.widest_stroke(0, 0.12) <= 0.3),
         ("one stroke down at the bottom, on the right", lambda s: s.strokes_across(0.85, 1) == 1 and s.inked(0.45, 1, 0.85, 1) >= 0.9),
-        ("nothing on the left at the bottom", lambda s: s.inked(0, 0.3, 0.8, 1) <= 0.2),
+        ("nothing on the left at the bottom", lambda s: s.inked(0, 0.3, 0.85, 1) <= 0.2),
     ],
     5: [
         ("no loop", lambda s: not s.loops),
         ("a flag at the top right", lambda s: s.end_in(0.5, 1, 0, 0.3)),
         ("upright on the left at the top", lambda s: s.inked(0, 0.4, 0.2, 0.45) >= 0.8 and s.inked(0.65, 1, 0.2, 0.4) <= 0.3),
         ("a bowl on the right below", lambda s: s.inked(0.6, 1, 0.55, 0.85) >= 0.6),
-        ("the bowl is open on the left, unlike a 6", lambda s: s.inked(0, 0.3, 0.55, 0.8) <= 0.4),
+        # Open there, unless the ink is just the tail curling back up and ending.
+        ("the bowl is open on the left, unlike a 6", lambda s: s.inked(0, 0.3, 0.55, 0.8) <= 0.4 or _tail_curls_up(s)),
         ("ends bottom left", lambda s: s.end_in(0, 0.5, 0.65, 1)),
     ],
     6: [
@@ -322,15 +330,30 @@ def _one_stroke(shape: Shape) -> bool:
     # Rows from 10% to 80% down: below the very top, above any foot.
     for number in range(int(0.1 * height), int(0.8 * height)):
         runs = _runs(shape.ink[number])
-        if not runs or len(runs) > 2 or (len(runs) == 2 and number > 0.55 * height):
+        # Only the pointed tip of a flag may hang beside the upright below the top half.
+        tip = len(runs) == 2 and runs[0][1] - runs[0][0] <= 0.05 * height
+        if not runs or len(runs) > 2 or (len(runs) == 2 and number > 0.55 * height and not tip):
             return False  # a gap, or more beside the upright than a flag
         start, end = runs[-1]  # the right-most stroke is the upright
         if len(runs) == 2:
             flag.append((runs[0][0] + runs[0][1]) / 2)  # the left stroke is the flag: note its middle
-        elif flag and end - start > 0.25 * height:
-            return False  # something joins the upright below the flag: a 4's bar
+        elif end - start > 0.25 * height:
+            if not _upright_below(shape, number):
+                # A thick foot reaching up into these rows: the upright ends here.
+                # Leave out the last few rows too, where its edge bulges out into the foot.
+                middle = np.median(edges) if edges else end
+                for _ in range(int(0.12 * height)):
+                    if edges and edges[-1] > middle + 1:
+                        edges.pop()
+                break
+            if flag:
+                return False  # something joins the upright below the flag: a 4's bar
+            edges.append(end)  # a flag joining the upright: its edge counts, but not its width
+            continue
         edges.append(end)
         widths.append(end - start)
+    if len(edges) < 0.3 * height:
+        return False  # too little upright above the wide part to be a 1
     # Going down, a flag moves away from the upright (to the left), never back towards it.
     if any(lower > upper + 1 for upper, lower in zip(flag, flag[1:])):
         return False  # the "flag" curves back towards the upright
@@ -338,7 +361,44 @@ def _one_stroke(shape: Shape) -> bool:
     rows = np.arange(len(edges))
     slant, offset = np.polyfit(rows, edges, 1)
     wobble = np.abs(np.polyval([slant, offset], rows) - edges).max()  # furthest the edge strays from that line
-    return abs(slant) <= 0.45 and wobble <= 0.06 * height and float(np.median(widths)) <= 0.25 * height
+    thin = bool(widths) and float(np.median(widths)) <= 0.25 * height
+    return abs(slant) <= 0.45 and wobble <= 0.06 * height and thin
+
+
+def _tail_curls_up(shape: Shape) -> bool:
+    # Whether a 5's bowl comes round and its tail curls back up, ending at the
+    # lower left. Above that end, the left side has a gap where the bowl swung
+    # out to the right; a 6 left open is inked all the way down its back instead.
+    if shape.pieces > 2:
+        return False  # a 5 is one or two strokes; more pieces means broken strokes, and gaps that mean nothing
+    for x, y in shape.ends:
+        if x <= 0.45 and 0.55 <= y <= 0.85 and shape.inked(0, 0.3, 0.35, y - 0.05) < 1:
+            return True
+    return False
+
+
+def _above_base(shape: Shape) -> Shape:
+    # The character cut off on the right where its ink above the bottom 30%
+    # ends, if a base sticks out well past that; otherwise the character as it is.
+    columns = np.nonzero(shape.rows(0, 0.7).any(axis=0))[0]
+    width = shape.ink.shape[1]
+    right = columns[-1] + 1 if columns.size else width
+    if right > (1 - LONG_BASE) * width:
+        return shape
+    # Stroke ends are fractions of the width, so stretch them to fit the narrower box.
+    return Shape(ink=shape.ink[:, :right], ends=[(x * width / right, y) for x, y in shape.ends])
+
+
+def _upright_below(shape: Shape, row: int) -> bool:
+    # Whether a thin upright stroke carries on below a row, as under a 4's bar,
+    # rather than the ink just ending there, as under a 1's foot.
+    height = shape.ink.shape[0]
+    thin = 0
+    for line in shape.ink[row + 1 :]:
+        runs = _runs(line)
+        if len(runs) == 1 and runs[0][1] - runs[0][0] <= 0.25 * height:
+            thin += 1
+    return thin >= 0.1 * height
 
 
 def _loops(ink: np.ndarray) -> list[Loop]:

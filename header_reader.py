@@ -142,7 +142,12 @@ def handwriting(scan: np.ndarray, printed: np.ndarray, covered: np.ndarray, scal
     # Which pixels are handwriting, as a True/False image, given the ink on
     # the scan, on the blank rubric, and the blank rubric's ink spread out a
     # little to allow for the scan being slightly off.
-    writing = _strokes(np.clip(scan - covered, 0, 1))
+    # Next to the print, a light pixel is more likely the blurred edge of the
+    # print than pencil, so only dark ones count there. Otherwise a digit
+    # touching the line would pick up the line's faint edge as a hairline.
+    slack = max(1, int(round(PRINT_SLACK * scale)))
+    near_print = cv2.dilate(printed, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (4 * slack + 1, 4 * slack + 1))) >= STRONG_INK
+    writing = _strokes(np.clip(scan - covered, 0, 1), light_allowed=~near_print)
     return writing | _on_the_line(scan, printed, scale)
 
 
@@ -160,11 +165,15 @@ def _offset(gray: np.ndarray, blank: np.ndarray, box: tuple, scale: float) -> tu
     return dx - search, dy - search
 
 
-def _strokes(writing: np.ndarray) -> np.ndarray:
+def _strokes(writing: np.ndarray, light_allowed: np.ndarray | None = None) -> np.ndarray:
     # Pen strokes: anything at least STRONG_INK dark, together with the
     # lighter pixels around it down to WEAK_INK, so pencil keeps its edges
-    # but a faint smudge on its own doesn't count.
-    weak = (writing >= WEAK_INK).astype(np.uint8)
+    # but a faint smudge on its own doesn't count. light_allowed says where
+    # those lighter pixels may be kept (everywhere if None).
+    weak = writing >= WEAK_INK
+    if light_allowed is not None:
+        weak &= light_allowed | (writing >= STRONG_INK)
+    weak = weak.astype(np.uint8)
     count, labels = cv2.connectedComponents(weak, connectivity=8)
     keep = np.zeros(count, bool)
     keep[labels[writing >= STRONG_INK]] = True
@@ -253,6 +262,12 @@ def _characters(writing: np.ndarray, scale: float) -> list[_Mark]:
     tallest = max(stats[i, cv2.CC_STAT_HEIGHT] for i in marks)
     if tallest < MIN_HEIGHT * scale:
         return []  # only dots and dust
+    # Short bits along the top edge are the bottoms of the printed title just
+    # above the blank, where the scan's print sits a little off the blank
+    # rubric's. Writing that runs off the top stays joined to the rest of its
+    # character, so it is taller. Leave the bits out, or they would be merged
+    # into the characters below them.
+    marks = [i for i in marks if stats[i, cv2.CC_STAT_TOP] > 0 or stats[i, cv2.CC_STAT_HEIGHT] >= LETTER * tallest]
 
     # Marks that overlap side to side by at least half the narrower one's width are one character.
     groups = [[i] for i in marks]
