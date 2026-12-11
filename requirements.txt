@@ -3,4 +3,5 @@ numpy
 pymupdf
 openpyxl
 PySide6-Essentials
+rapidocr-onnxruntime==1.2.3
 pytest
