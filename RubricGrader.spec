@@ -6,13 +6,15 @@
 #
 # The program is written to dist\RubricGrader.exe.
 
+from PyInstaller.utils.hooks import collect_data_files
+
 a = Analysis(
     ["app.py"],
     pathex=[],
     binaries=[],
     # The blank rubric every scan is lined up against. aligner.py looks for it
     # next to itself, which inside the .exe is this folder.
-    datas=[("templates/FoD_rubric_blank.pdf", "templates")],
+    datas=[("templates/FoD_rubric_blank.pdf", "templates")] + collect_data_files("rapidocr_onnxruntime"),  # + the handwriting model (text_reader.py)
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

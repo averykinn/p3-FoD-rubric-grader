@@ -605,6 +605,7 @@ class ReviewPanel(QFrame):
         self.loading = False
         self.boxes: dict[str, ScoreBox] = {}
         self.header_boxes: dict[str, HeaderBox] = {}
+        self.name_boxes: dict[str, QLineEdit] = {}  # team member names, by question key
 
         # "Start over" sits in the top-left corner, level with the centred title.
         self.start_over_button = QPushButton("‹ Start over", objectName="link")
@@ -653,6 +654,13 @@ class ReviewPanel(QFrame):
             self.boxes[question.key] = box
             form.addWidget(label, row, 1, Qt.AlignmentFlag.AlignRight)
             form.addWidget(box, row, 2)
+            if question.name_box is not None:  # a team member: their name (guessed from the handwriting) takes the label's place
+                name = QLineEdit(placeholderText=question.label, toolTip=f"{question.label}'s name")
+                name.setFixedWidth(190)
+                name.textEdited.connect(lambda text, key=question.key: self._name_edited(key, text))
+                self.name_boxes[question.key] = name
+                label.hide()
+                form.addWidget(name, row, 1, Qt.AlignmentFlag.AlignRight)
             row += 1
         form.addWidget(self._rule(), row, 0, 1, 4)
 
@@ -719,6 +727,8 @@ class ReviewPanel(QFrame):
         for key, box in self.boxes.items():
             box.setText(page.answers.get(key, "") if page else "")
             self._restyle(key)
+        for key, box in self.name_boxes.items():
+            box.setText(page.names.get(key, "") if page else "")
         self.comments.setPlainText(page.comments if page else "")
         self.loading = False
         self._update_hint()
@@ -731,6 +741,11 @@ class ReviewPanel(QFrame):
         self._restyle(key)
         self._update_hint()
         self.edited.emit()
+
+    def _name_edited(self, key: str, text: str) -> None:
+        if self.page is not None:
+            self.page.names[key] = text
+            self.edited.emit()
 
     def _header_edited(self, key: str, text: str) -> None:
         if self.page is None:

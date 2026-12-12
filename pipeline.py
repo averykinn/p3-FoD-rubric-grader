@@ -23,6 +23,7 @@ from aligner import AlignmentError, Template, align_all, load_template
 from grader import QUESTIONS, read_page
 from header_reader import HEADER_FIELDS, read_header
 from rasterizer import DEFAULT_DPI, rasterize_page
+from text_reader import MEMBER_KEYS, read_text
 
 # Phone photos saved as PDF can have enormous pages (a 72 dpi photo of a
 # sheet of paper is several feet across). Render those smaller: the aligner
@@ -35,7 +36,7 @@ HEADER_BY_KEY = {header.key: header for header in HEADER_FIELDS}
 
 
 HEADER_AREA = (15, 30, 570, 72) # The "Class Time / Team # / Presentation Round #" line in PDF, (left, top, right, bottom)
-COLUMNS = ["File", "Page", "Rubric"] + [header.label for header in HEADER_FIELDS] + [question.label for question in QUESTIONS] + ["Comments"]
+COLUMNS = ["File", "Page", "Rubric"] + [header.label for header in HEADER_FIELDS] + [question.label for question in QUESTIONS] + [f"{question.label} Name" for question in QUESTIONS if question.name_box is not None] + ["Comments"]
 LABEL_COLUMNS = 3 + len(HEADER_FIELDS)  # File, Page, Rubric, Class Time, Team # and Round # name each row
 
 QUESTIONS_BY_KEY = {question.key: question for question in QUESTIONS}
@@ -59,6 +60,7 @@ class PageResult:
     rubric: int = 1  # which rubric on the page
     rubrics_on_page: int = 1
     header: dict[str, str] = field(default_factory=dict)  # Class Time, Team #, Round # as read or typed in, by HEADER_FIELDS key
+    names: dict[str, str] = field(default_factory=dict)  # team member names as read or typed in, by question key ("member_1"...)
 
     @property
     def where(self) -> str:
@@ -111,6 +113,7 @@ def scan_page(image: np.ndarray, source: Path, page_number: int, template: Templ
             answers = {key: "" if reading.value is None else str(reading.value) for key, reading in readings.items()}
             notes = {key: reading.note for key, reading in readings.items() if reading.note}
             result = PageResult(source, page_number, answers, notes, header=_read_header(alignment.image, template, notes))
+            result.names, result.comments = _read_text(alignment.image, template)  # a first guess, for the TA to fix
         result.rubric, result.rubrics_on_page = number, len(alignments)
         results.append((result, alignment.image))
     return results
@@ -126,6 +129,15 @@ def _read_header(aligned: np.ndarray, template: Template, notes: dict[str, str])
         return {}
     notes.update({key: reading.note for key, reading in readings.items() if reading.note})
     return {key: reading.text for key, reading in readings.items()}
+
+
+def _read_text(aligned: np.ndarray, template: Template) -> tuple[dict[str, str], str]:
+    # The handwritten names and comments, or nothing if reading them fails:
+    # the scores were read fine, and the TA can type the rest in.
+    try:
+        return read_text(aligned, template.gray, DEFAULT_DPI)
+    except Exception:
+        return {}, ""
 
 
 def header_strip(aligned: np.ndarray, dpi: int = DEFAULT_DPI) -> np.ndarray:
@@ -178,7 +190,10 @@ def write_xlsx(pages: Iterable[PageResult], xlsx_path: str | Path) -> None:
     for page in pages:
         header = [_score_value(page.header.get(field.key, "")) for field in HEADER_FIELDS]
         scores = [_score_value(page.answers.get(question.key, "")) for question in QUESTIONS]
-        sheet.append([page.source.name, page.page_number, page.rubric, *header, *scores, page.comments.strip() or None]) # Rubric number is now in the excel
+        names = [page.names.get(key, "").strip() or None for key in MEMBER_KEYS]
+        sheet.append([page.source.name, page.page_number, page.rubric, *header, *scores, *names, page.comments.strip() or None]) # Rubric number is now in the excel
+        for column in range(len(COLUMNS) - len(names), len(COLUMNS)):  # a name like "=Bo" would be saved as a formula too
+            sheet.cell(sheet.max_row, column).data_type = "s"
         # A comment like "= needs work" would otherwise be saved as a formula.
         sheet.cell(sheet.max_row, len(COLUMNS)).data_type = "s"
         for column, value in enumerate(header, start=4):  # same for a class time like "=9"
@@ -201,7 +216,7 @@ def write_xlsx(pages: Iterable[PageResult], xlsx_path: str | Path) -> None:
         row[-1].alignment = Alignment(vertical="top", wrap_text=True)
 
     file_width = max([len(COLUMNS[0])] + [len(str(cell.value)) for cell in sheet["A"][1:]])
-    widths = [min(file_width + 2, 50), 8, 8] + [max(len(header.label) + 2, 9) for header in HEADER_FIELDS] + [max(len(question.label) + 2, 8) for question in QUESTIONS] + [60] # widths for excel columns
+    widths = [min(file_width + 2, 50), 8, 8] + [max(len(header.label) + 2, 9) for header in HEADER_FIELDS] + [max(len(question.label) + 2, 8) for question in QUESTIONS] + [18] * len(MEMBER_KEYS) + [60] # widths for excel columns
     for index, width in enumerate(widths, 1):
         sheet.column_dimensions[get_column_letter(index)].width = width
     sheet.freeze_panes = sheet.cell(2, LABEL_COLUMNS + 1)
