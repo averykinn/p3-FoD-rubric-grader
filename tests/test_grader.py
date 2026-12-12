@@ -58,7 +58,8 @@ def test_bubble_positions_match_the_template_pdf():
 
 def test_blank_rubric(template):
     readings = read_page(template.gray, template)
-    assert all(reading.value is None for reading in readings.values())
+    # An empty topic is read as 0 (and noted, below); an empty member row stays blank.
+    assert values(readings) == {key: 0 if key in TOPICS else None for key in readings}
     # Every topic needs a score; empty team member rows are normal.
     assert set(notes(readings)) == set(TOPICS)
 
@@ -80,6 +81,7 @@ def test_tilted_scans_are_read(template, angle):
     assert notes(readings) == {}
 
 
+@pytest.mark.skipif(not (FIXTURES / "real_photo.jpg").exists(), reason="tests/fixtures/real_photo.jpg isn't in the repo")
 def test_real_phone_photo(template):
     # A phone photo of a real filled-in rubric: sideways, on a table, with the paper slightly bent.
     # (cv2.imread can't open paths with non-English characters on Windows.)
