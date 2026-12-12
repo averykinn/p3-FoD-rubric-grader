@@ -1,0 +1,35 @@
+# Runs the test suite on GitHub every time someone pushes or opens a pull request.
+# The result shows as a green check or red X next to the commit / PR.
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:  # adds a "Run workflow" button on the Actions tab
+
+jobs:
+  test:
+    # Windows, to match the computers the app is built and used on.
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip  # reuse downloaded packages between runs
+
+      - name: Install requirements
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Run the tests
+        env:
+          QT_QPA_PLATFORM: offscreen  # test the Qt window without a screen
+        run: python -m pytest tests -v

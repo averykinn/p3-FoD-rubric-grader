@@ -46,7 +46,7 @@ def test_scan_pdf_reads_every_page(tmp_path, template):
     pdf = fakes.save_pdf([fakes.tilt(good, 2), unsure, not_a_rubric], tmp_path / "batch.pdf")
     assert count_pages(pdf) == 3
 
-    results = list(scan_pdf(pdf, template))
+    results = [rubric for page in scan_pdf(pdf, template) for rubric in page]  # one list per page
     assert [page.page_number for page, _ in results] == [1, 2, 3]
     assert all(page.source == pdf for page, _ in results)
 
@@ -68,19 +68,19 @@ def test_scan_pdf_reads_every_page(tmp_path, template):
 def test_one_bad_page_doesnt_stop_the_rest(tmp_path, template, monkeypatch):
     import pipeline
 
-    real_align = pipeline.align
+    real_align_all = pipeline.align_all
     calls = []
 
-    def flaky_align(image, template):
+    def flaky_align_all(image, template):
         calls.append(1)
         if len(calls) == 2:
             raise np.linalg.LinAlgError("Singular matrix")
-        return real_align(image, template)
+        return real_align_all(image, template)
 
-    monkeypatch.setattr(pipeline, "align", flaky_align)
+    monkeypatch.setattr(pipeline, "align_all", flaky_align_all)
     page = fakes.filled_page(template, ANSWERS)
     pdf = fakes.save_pdf([page, page, page], tmp_path / "three.pdf")
-    results = [result for result, _ in scan_pdf(pdf, template)]
+    results = [result for page in scan_pdf(pdf, template) for result, _ in page]
     assert [bool(result.error) for result in results] == [False, True, False]
     assert "LinAlgError" in results[1].error
     assert results[2].answers == EXPECTED_TEXT
@@ -109,7 +109,7 @@ def test_huge_pages_are_rendered_smaller(tmp_path, template):
     pdf = fakes.save_pdf([fakes.filled_page(template, ANSWERS)], tmp_path / "photo.pdf", dpi=20)
     with pymupdf.open(pdf) as doc:
         assert _render_dpi(doc[0]) == 32
-    [(page, _)] = list(scan_pdf(pdf, template))
+    [[(page, _)]] = list(scan_pdf(pdf, template))
     assert page.answers == EXPECTED_TEXT
 
 
@@ -149,7 +149,8 @@ def test_broken_pdf_is_refused(tmp_path):
         ("team", "11", False),
         ("team", "x", False),
         ("round", "5", True),
-        ("round", "6", False),
+        ("round", "10", True),
+        ("round", "11", False),
         ("round", "0", False),
         ("class_time", "9", True),
         ("class_time", "10 AM", True),
@@ -175,10 +176,12 @@ def test_write_xlsx(tmp_path):
     rows = list(sheet.iter_rows(values_only=True))
     assert list(rows[0]) == COLUMNS == [
         "File", "Page", "Rubric", "Class Time", "Team #", "Round #", "Presentation", "Quality", "Delivery", "QA",
-        "Member #1", "Member #2", "Member #3", "Member #4", "Member #5", "Member #6", "Comments",
+        "Member #1", "Member #2", "Member #3", "Member #4", "Member #5", "Member #6",
+        "Member #1 Name", "Member #2 Name", "Member #3 Name", "Member #4 Name", "Member #5 Name", "Member #6 Name",
+        "Comments",
     ]
-    assert rows[1] == ("monday.pdf", 1, 1, "10 AM", 4, 2, 8, 10, 9, 10, 4, 3, 5, None, None, None, 'Great demo, "clear" slides\nsecond line')
-    assert rows[2] == ("tuesday.pdf", 3, 2, None, None, None, 7) + (None,) * 10
+    assert rows[1] == ("monday.pdf", 1, 1, "10 AM", 4, 2, 8, 10, 9, 10, 4, 3, 5, None, None, None, *(None,) * 6, 'Great demo, "clear" slides\nsecond line')
+    assert rows[2] == ("tuesday.pdf", 3, 2, None, None, None, 7) + (None,) * 16
     assert len(rows) == 3
 
     # The header row and the File, Page, Rubric, Class Time, Team # and Round # columns are bold and stay on screen.
@@ -217,6 +220,6 @@ def test_xlsx_comments_cant_turn_into_formulas_and_scores_are_tidied(tmp_path):
     out = tmp_path / "grades.xlsx"
     write_xlsx(pages, out)
     sheet = openpyxl.load_workbook(out).active
-    assert [cell.value for cell in sheet["Q"][1:]] == comments
-    assert {cell.data_type for cell in sheet["Q"][1:]} == {"s"}  # text, not formulas
+    assert [cell.value for cell in sheet["W"][1:]] == comments
+    assert {cell.data_type for cell in sheet["W"][1:]} == {"s"}  # text, not formulas
     assert {cell.value for cell in sheet["H"][1:]} == {5}
