@@ -121,6 +121,8 @@ def test_writing_into_the_title_is_noted(template):
 def test_real_handwriting(template, fixture, expected, most_wrong, most_unsure):
     # The header lines of four real rubrics per file, filled in by hand, scanned
     # and straightened: Class Time, Team # and Round # on each.
+    if not (FIXTURES / fixture).exists():
+        pytest.skip(f"tests/fixtures/{fixture} isn't in the repo")
     strips = cv2.imdecode(np.fromfile(FIXTURES / fixture, np.uint8), cv2.IMREAD_GRAYSCALE)
     wrong = unsure = 0
     for strip, values in zip(np.split(strips, 4), expected):

@@ -436,7 +436,7 @@ def test_unsure_header_is_yellow_until_checked(window, demo_pdf, monkeypatch):
     assert panel.header_boxes["team"].property("state") == ""
 
 
-@pytest.mark.parametrize("key, text", [("team", "11"), ("team", "0"), ("round", "6")])
+@pytest.mark.parametrize("key, text", [("team", "11"), ("team", "0"), ("round", "11")])
 def test_team_and_round_numbers_are_limited(window, demo_pdf, dialogs, key, text):
     scan(window, [demo_pdf])
     window.review.page_list.select(1)
