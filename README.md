@@ -16,7 +16,8 @@ py -m venv .venv
 
 1. **Upload screen:** drag scanned rubric PDFs onto the orange panel, or click
    **Upload PDF(s)**. Every page is straightened and its bubbles are read.
-   **Edit Export Destination** picks where the Excel file is saved (it's remembered).
+   **New Excel File** picks a name for a new workbook; **Add to Existing File** picks
+   a workbook exported before, e.g. to add a rubric that was missed (either is remembered).
 2. **Review screen:** the pages are listed on the left. Click one to see its scores
    on the right, and type over any that are wrong. Yellow boxes are ones the reader
    wasn't sure about (hover for why); press Enter to keep a yellow box's value.
@@ -34,7 +35,14 @@ py -m venv .venv
    rubric, class time, team #, round #, the four topic scores, each member's
    participation score and the comments. The header row names every column, the
    File, Page, Rubric, Class Time, Team # and Round # columns label every row, and
-   they stay on screen while scrolling. Scores are saved as numbers.
+   they stay on screen while scrolling. Scores are saved as numbers. The last row
+   averages each topic score (not member participation); with a filter on, it
+   averages only the rows shown.
+   If the workbook already exists, the rubrics are **added to it** (or saved to a new
+   file, if you pick that instead), so one workbook can collect every class. Other
+   sheets, extra columns and formatting in it are kept. A rubric that's already in it
+   (same PDF name, page and rubric #, e.g. exported, fixed, then exported again) can
+   replace its old row or be added as a new one: the app asks.
 
 ### Building RubricGrader.exe
 
@@ -72,6 +80,14 @@ The "Underachieved (score = 0-4)" column only has four bubbles, which are read a
   it passes every rule for exactly one digit; otherwise the box gets a note.
   Writing that sits on the printed line or runs into the printed words is noted
   too, because part of it can't be told apart from the print.
+- `text_reader.py` reads the handwritten team member names and comments. It cleans
+  up each line with OpenCV first: it lines the blank rubric up with the scan around
+  the line and wipes out the print (and any long straight printed line), joins up
+  strokes that crossed it, and keeps only the marks that sit on this line, so faint
+  pencil is found and the tail of a "y" from the line above isn't. The writing is
+  then cut out and read by RapidOCR's small text recogniser, as letters only for
+  names. Handwriting is hard for it (about one letter in five is wrong), so names
+  and comments are a first guess for the TA to check.
 - `pipeline.py` ties those together for whole PDFs and writes the Excel file.
 - `app.py` is the window: the upload and review screens.
 

@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import app as rubric_app  # noqa: E402
 import fakes  # noqa: E402
-from pipeline import get_template  # noqa: E402
+from pipeline import PageResult, get_template, write_xlsx  # noqa: E402
 
 GOOD = {"presentation": 8, "quality": 10, "delivery": 9, "qa": 10, "member_1": 4, "member_2": 3}
 
@@ -29,12 +29,18 @@ class Dialogs:
     def __init__(self):
         self.shown = []
         self.yes = True  # answer to yes/no questions
-        self.replace = "replace"  # answer when the Excel file already exists
-        self.elsewhere = None  # the path picked in the "save somewhere else" file chooser (None = cancel)
+        self.add_or_new = "add"  # answer when the Excel file already exists
+        self.repeats = "replace"  # answer when rubrics on screen are already in it
+        self.elsewhere = None  # the path picked in the "new file" chooser (None = cancel)
+        self.existing = None  # the path picked in the "existing file" chooser (None = cancel)
 
-    def choose_export_path(self, parent, start):
-        self.shown.append(("choose", "Choose where to save the Excel file", ""))
+    def choose_new_path(self, parent, start):
+        self.shown.append(("choose", "Save to a new Excel file", ""))
         return self.elsewhere
+
+    def choose_existing_path(self, parent, start):
+        self.shown.append(("choose", "Choose the Excel file to add the rubrics to", ""))
+        return self.existing
 
     def choose_pdfs(self, parent):
         raise AssertionError("A test opened the real file chooser.")
@@ -43,9 +49,13 @@ class Dialogs:
         self.shown.append(("ask", title, text))
         return self.yes
 
-    def ask_replace(self, parent, path):
-        self.shown.append(("replace", str(path), ""))
-        return self.replace
+    def ask_add_or_new(self, parent, path):
+        self.shown.append(("add or new", str(path), ""))
+        return self.add_or_new
+
+    def ask_repeats(self, parent, path, repeats):
+        self.shown.append(("repeats", str(path), str(repeats)))
+        return self.repeats
 
     def show_warning(self, parent, title, text):
         self.shown.append(("warning", title, text))
@@ -72,7 +82,7 @@ def template():
 @pytest.fixture
 def dialogs(monkeypatch):
     fake = Dialogs()
-    for name in ("ask_yes_no", "ask_replace", "show_warning", "show_info", "choose_export_path", "choose_pdfs"):
+    for name in ("ask_yes_no", "ask_add_or_new", "ask_repeats", "show_warning", "show_info", "choose_new_path", "choose_existing_path", "choose_pdfs"):
         monkeypatch.setattr(rubric_app, name, getattr(fake, name))
     return fake
 
@@ -123,9 +133,10 @@ def type_into(box, text):
 
 
 def read_sheet(path):
-    # The exported rows as dicts keyed by the header row.
+    # The exported rows as dicts keyed by the header row, without the averages under them.
     header, *rows = openpyxl.load_workbook(path).active.iter_rows(values_only=True)
-    return [dict(zip(header, row)) for row in rows]
+    assert rows[-1][0] == "Average"
+    return [dict(zip(header, row)) for row in rows[:-1]]
 
 
 def test_upload_screen_to_review_screen(window, demo_pdf):
@@ -232,25 +243,79 @@ def test_export_can_be_cancelled(window, demo_pdf, dialogs):
     assert window.unsaved
 
 
-def test_existing_file_is_only_replaced_when_asked(window, demo_pdf, dialogs):
+def earlier_export(path):
+    # A workbook exported on another day, with one rubric in it.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_xlsx([PageResult(Path("monday.pdf"), 1, {"presentation": "5"})], path)
+
+
+def test_export_adds_to_an_existing_file(window, demo_pdf, dialogs):
+    path = window.export_path()
+    earlier_export(path)
+    scan(window, [demo_pdf])
+    assert window.review.panel.destination.text().startswith("Adds to")
+
+    dialogs.add_or_new = "cancel"
+    window.export()
+    assert len(read_sheet(path)) == 1 and window.unsaved
+
+    dialogs.add_or_new = "add"
+    window.export()
+    assert dialogs.titles("add or new") == [str(path)] * 2
+    assert [(row["File"], row["Page"]) for row in read_sheet(path)] == [("monday.pdf", 1), ("demo.pdf", 1), ("demo.pdf", 2), ("demo.pdf", 3)]
+    assert dialogs.shown[-1][2].startswith("Added 3 rubrics to")
+    assert not window.unsaved
+
+
+def test_exporting_again_replaces_its_own_rows(window, demo_pdf, dialogs):
+    scan(window, [demo_pdf])
+    path = window.export_path()
+    earlier_export(path)
+    window.export()
+    type_into(window.review.panel.boxes["presentation"], "3")  # a fix after exporting
+    dialogs.shown.clear()
+
+    window.export()
+    assert dialogs.titles("add or new") == []  # already chosen for this file
+    assert dialogs.titles("repeats") == [str(path)]
+    rows = read_sheet(path)
+    assert len(rows) == 4 and rows[1]["Presentation"] == 3
+    assert dialogs.shown[-1][2].startswith("Replaced 3 rubrics in")
+
+    dialogs.repeats = "add"
+    window.export()
+    assert len(read_sheet(path)) == 7
+
+
+def test_export_can_save_to_a_new_file_instead(window, demo_pdf, dialogs, tmp_path):
+    scan(window, [demo_pdf])
+    path = window.export_path()
+    earlier_export(path)
+    dialogs.add_or_new = "new"
+    window.export()  # ...and the file chooser is cancelled
+    assert len(read_sheet(path)) == 1 and window.unsaved
+
+    dialogs.elsewhere = tmp_path / "fresh.xlsx"
+    window.export()
+    assert len(read_sheet(dialogs.elsewhere)) == 3
+    assert len(read_sheet(path)) == 1  # the old file is left alone
+    assert window.export_path() == dialogs.elsewhere
+
+
+def test_a_file_that_isnt_grades_isnt_added_to(window, demo_pdf, dialogs, tmp_path):
     scan(window, [demo_pdf])
     path = window.export_path()
     path.parent.mkdir(parents=True)
     path.write_text("old")
-
-    dialogs.replace = "cancel"
-    window.export()
+    window.export()  # asked to save to a new file instead, then cancelled
+    assert dialogs.titles("ask") == ["Export anyway?", "Can't add to this file"]
+    assert "couldn't be opened" in dialogs.shown[-2][2]
     assert path.read_text() == "old"
-
-    dialogs.replace = "replace"
-    window.export()
-    assert len(read_sheet(path)) == 3
 
 
 def test_failed_export_offers_somewhere_else(window, demo_pdf, dialogs, tmp_path):
     scan(window, [demo_pdf])
     window.export_path().mkdir(parents=True)  # a folder where the file should go, so saving fails
-    dialogs.replace = "replace"
     window.export()  # ...and the file chooser is cancelled
     assert dialogs.titles("ask") == ["Export anyway?", "Export failed"]
     assert window.unsaved
@@ -290,14 +355,39 @@ def test_ctrl_page_down_moves_between_pages(window, demo_pdf):
     assert window.review.page_list.current == 0
 
 
-def test_choosing_the_export_destination(window, monkeypatch, tmp_path):
+def test_choosing_a_new_file(window, dialogs, demo_pdf, tmp_path):
     chosen = tmp_path / "elsewhere" / "fod_scores.xlsx"
-    monkeypatch.setattr(rubric_app, "choose_export_path", lambda parent, start: chosen)
-    window.upload.destination_button.click()
+    earlier_export(chosen)  # the file chooser already asked about replacing it
+    dialogs.elsewhere = chosen
+    window.upload.new_file_button.click()
     assert window.export_path() == chosen
     assert window.settings.value("export_path") == str(chosen)
-    assert "fod_scores.xlsx" in window.upload.destination.text()
+    assert window.upload.destination.text() == f"Exports to {Path('elsewhere', 'fod_scores.xlsx')}"
     assert window.upload.destination.toolTip() == str(chosen)
+
+    scan(window, [demo_pdf])
+    window.export()
+    assert dialogs.titles("add or new") == []
+    assert len(read_sheet(chosen)) == 3  # replaced
+
+
+def test_choosing_an_existing_file(window, dialogs, demo_pdf, tmp_path):
+    dialogs.existing = tmp_path / "budget.xlsx"
+    dialogs.existing.write_text("not a workbook")
+    window.upload.existing_file_button.click()
+    assert dialogs.titles("warning") == ["Can't add to this file"]
+    assert window.export_path() != dialogs.existing
+
+    dialogs.existing = tmp_path / "fall" / "grades.xlsx"
+    earlier_export(dialogs.existing)
+    window.upload.existing_file_button.click()
+    assert window.export_path() == dialogs.existing
+    assert window.upload.destination.text() == f"Adds to {Path('fall', 'grades.xlsx')}"
+
+    scan(window, [demo_pdf])
+    window.export()
+    assert dialogs.titles("add or new") == []  # picked to add to, so not asked again
+    assert len(read_sheet(dialogs.existing)) == 4
 
 
 def test_old_csv_destination_becomes_xlsx(window, tmp_path):
