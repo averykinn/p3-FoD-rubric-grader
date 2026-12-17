@@ -668,6 +668,9 @@ class ReviewPanel(QFrame):
         header = QGridLayout()
         header.addWidget(title, 0, 0, Qt.AlignmentFlag.AlignHCenter)
         header.addWidget(self.start_over_button, 0, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.add_button = QPushButton("+ Add PDF(s)", objectName="link")  # more scans, without starting over
+        self.add_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        header.addWidget(self.add_button, 0, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
         self.hint = QLabel(objectName="hint", wordWrap=True)
         self.hint.hide()
         self.header_picture = HeaderPicture()
@@ -913,6 +916,7 @@ class MainWindow(QMainWindow):
         self.review.panel.edited.connect(self.page_edited)
         self.review.panel.export_button.clicked.connect(self.export)
         self.review.panel.start_over_button.clicked.connect(self.start_over)
+        self.review.panel.add_button.clicked.connect(self.add_pdfs)
         # Ctrl+PageDown / Ctrl+PageUp: next / previous page, without the mouse.
         for keys, step in (("Ctrl+PgDown", 1), ("Ctrl+PgUp", -1)):
             shortcut = QShortcut(QKeySequence(keys), self.review)
@@ -968,9 +972,22 @@ class MainWindow(QMainWindow):
 
     # --- reading PDFs -------------------------------------------------------
 
+    def add_pdfs(self) -> None:
+        # More PDFs from the review screen. Their rubrics are added after the
+        # ones already here; a PDF that's already here is skipped.
+        loaded = {page.source.resolve() for page in self.pages}
+        chosen = choose_pdfs(self)
+        paths = [path for path in chosen if path.resolve() not in loaded]
+        if len(paths) < len(chosen):
+            skipped = len(chosen) - len(paths)
+            show_info(self, "Already added", f"Skipped {plural(skipped, 'PDF')} that {'is' if skipped == 1 else 'are'} already on this screen.")
+        if paths:
+            self.start_scan(paths)
+
     def start_scan(self, paths: list[Path]) -> None:
         if self.thread is not None:
             return
+        self.stack.setCurrentWidget(self.upload)  # its progress bar shows the reading; the review screen comes back after
         self.upload.set_busy(True)
         self.thread = QThread(self)
         self.worker = ScanWorker(paths)
