@@ -14,10 +14,14 @@ import fakes  # noqa: E402
 from pipeline import (  # noqa: E402
     COLUMNS,
     HEADER_AREA,
+    GradesFileError,
     PageResult,
     _render_dpi,
+    add_to_xlsx,
     check_answer,
+    check_grades_file,
     count_pages,
+    count_repeats,
     get_template,
     header_strip,
     missing_header,
@@ -182,12 +186,106 @@ def test_write_xlsx(tmp_path):
     ]
     assert rows[1] == ("monday.pdf", 1, 1, "10 AM", 4, 2, 8, 10, 9, 10, 4, 3, 5, None, None, None, *(None,) * 6, 'Great demo, "clear" slides\nsecond line')
     assert rows[2] == ("tuesday.pdf", 3, 2, None, None, None, 7) + (None,) * 16
-    assert len(rows) == 3
+    assert len(rows) == 4  # and the averages
 
     # The header row and the File, Page, Rubric, Class Time, Team # and Round # columns are bold and stay on screen.
     assert all(cell.font.bold for cell in sheet[1])
     assert all(sheet.cell(2, column).font.bold for column in range(1, 7)) and not sheet["G2"].font.bold
     assert sheet.freeze_panes == "G2"
+
+
+def test_xlsx_averages_each_topic(tmp_path):
+    pages = [PageResult(Path("a.pdf"), n, {"presentation": "8", "quality": str(n), "member_1": "5"}) for n in (1, 2, 3)]
+    out = tmp_path / "grades.xlsx"
+    write_xlsx(pages, out)
+    sheet = openpyxl.load_workbook(out).active
+    assert sheet["A5"].value == "Average"
+    # Only the four topics; SUBTOTAL leaves out rows a filter hides.
+    assert [sheet.cell(5, column).value for column in range(7, 12)] == [
+        '=IFERROR(SUBTOTAL(101,G2:G4),"")', '=IFERROR(SUBTOTAL(101,H2:H4),"")',
+        '=IFERROR(SUBTOTAL(101,I2:I4),"")', '=IFERROR(SUBTOTAL(101,J2:J4),"")', None,
+    ]
+    assert sheet.auto_filter.ref == "A1:W4"  # sorting leaves the averages at the bottom
+
+
+def test_add_to_xlsx_keeps_whats_there(tmp_path):
+    out = tmp_path / "grades.xlsx"
+    write_xlsx([PageResult(Path("monday.pdf"), 1, {"presentation": "6"}), PageResult(Path("monday.pdf"), 2, {"presentation": "8"})], out)
+    # Things done to the workbook in Excel since: a highlight, an extra column, another sheet.
+    book = openpyxl.load_workbook(out)
+    book.active["A2"].fill = openpyxl.styles.PatternFill("solid", fgColor="FFFF00")
+    book.active["X1"], book.active["X2"] = "Regrade?", "yes"
+    book.create_sheet("Notes")["A1"] = "keep me"
+    book.save(out)
+
+    forgotten = PageResult(Path("tuesday.pdf"), 1, {"presentation": "10"}, comments="=late")
+    assert count_repeats([forgotten], out) == 0
+    assert add_to_xlsx([forgotten], out) == (1, 0)
+
+    book = openpyxl.load_workbook(out)
+    sheet = book["Grades"]
+    assert [(row[0], row[6]) for row in sheet.iter_rows(min_row=2, values_only=True)] == [
+        ("monday.pdf", 6), ("monday.pdf", 8), ("tuesday.pdf", 10), ("Average", '=IFERROR(SUBTOTAL(101,G2:G4),"")'),
+    ]
+    assert sheet["A2"].fill.fgColor.rgb == "00FFFF00" and sheet["X2"].value == "yes"
+    assert book["Notes"]["A1"].value == "keep me"
+    assert sheet["W4"].value == "=late" and sheet["W4"].data_type == "s"
+    assert sheet["A4"].font.bold and sheet.auto_filter.ref == "A1:X4"
+
+
+def test_add_to_xlsx_replaces_repeats_when_asked(tmp_path):
+    out = tmp_path / "grades.xlsx"
+    first = [PageResult(Path("scan.pdf"), 1, {"presentation": "6"}, comments="old"), PageResult(Path("scan.pdf"), 2, {"presentation": "7"})]
+    write_xlsx(first, out)
+    fixed = [PageResult(Path("scan.pdf"), 1, {"presentation": "9"}), PageResult(Path("scan.pdf"), 3, {"presentation": "5"})]
+    assert count_repeats(fixed, out) == 1
+
+    assert add_to_xlsx(fixed, out, replace_repeats=True) == (1, 1)
+    rows = list(openpyxl.load_workbook(out).active.iter_rows(min_row=2, values_only=True))
+    assert [(row[1], row[6], row[-1]) for row in rows[:-1]] == [(1, 9, None), (2, 7, None), (3, 5, None)]  # the old comment is gone too
+    assert rows[-1][0] == "Average" and len(rows) == 4  # one average row, at the bottom
+
+    assert add_to_xlsx(fixed[:1], out, replace_repeats=False) == (1, 0)
+    assert [row[1] for row in openpyxl.load_workbook(out).active.iter_rows(min_row=2, values_only=True)] == [1, 2, 3, 1, None]
+
+
+def test_a_pdf_scanned_twice_keeps_both_rows(tmp_path):
+    out = tmp_path / "grades.xlsx"
+    twice = [PageResult(Path("scan.pdf"), 1, {"presentation": "6"}), PageResult(Path("scan.pdf"), 1, {"presentation": "7"})]
+    write_xlsx(twice, out)
+    assert count_repeats(twice, out) == 2
+    assert add_to_xlsx(twice, out) == (0, 2)  # each replaces its own row
+    assert [row[6] for row in openpyxl.load_workbook(out).active.iter_rows(min_row=2, max_row=3, values_only=True)] == [6, 7]
+
+
+def test_only_grades_files_can_be_added_to(tmp_path):
+    text = tmp_path / "notes.xlsx"
+    text.write_text("not a workbook")
+    with pytest.raises(GradesFileError, match="couldn't be opened"):
+        check_grades_file(text)
+
+    other = tmp_path / "budget.xlsx"
+    book = openpyxl.Workbook()
+    book.active.append(["File", "Page", "Cost"])
+    book.save(other)
+    with pytest.raises(GradesFileError, match="missing: Presentation, Quality, Delivery, QA"):
+        add_to_xlsx([PageResult(Path("a.pdf"), 1, {})], other)
+    assert openpyxl.load_workbook(other).active.max_row == 1  # untouched
+
+
+def test_older_grades_file_gets_the_new_columns(tmp_path):
+    # Made before the Rubric, Class Time... columns existed.
+    old = tmp_path / "old.xlsx"
+    book = openpyxl.Workbook()
+    book.active.append(["File", "Page", "Presentation", "Quality", "Delivery", "QA"])
+    book.active.append(["a.pdf", 1, 7, 8, 9, 10])
+    book.save(old)
+    add_to_xlsx([PageResult(Path("b.pdf"), 1, {"presentation": "5"}, header={"team": "3"})], old)
+    sheet = openpyxl.load_workbook(old).active
+    header = [cell.value for cell in sheet[1]]
+    assert header[:6] == ["File", "Page", "Presentation", "Quality", "Delivery", "QA"] and set(COLUMNS) <= set(header)
+    assert sheet.cell(3, 1).value == "b.pdf" and sheet.cell(3, 3).value == 5 and sheet.cell(3, header.index("Team #") + 1).value == 3
+    assert sheet.cell(4, 3).value == '=IFERROR(SUBTOTAL(101,C2:C3),"")'
 
 
 def test_class_time_cant_turn_into_a_formula(tmp_path):
@@ -220,6 +318,6 @@ def test_xlsx_comments_cant_turn_into_formulas_and_scores_are_tidied(tmp_path):
     out = tmp_path / "grades.xlsx"
     write_xlsx(pages, out)
     sheet = openpyxl.load_workbook(out).active
-    assert [cell.value for cell in sheet["W"][1:]] == comments
-    assert {cell.data_type for cell in sheet["W"][1:]} == {"s"}  # text, not formulas
-    assert {cell.value for cell in sheet["H"][1:]} == {5}
+    assert [cell.value for cell in sheet["W"][1:-1]] == comments  # [-1] is the averages
+    assert {cell.data_type for cell in sheet["W"][1:-1]} == {"s"}  # text, not formulas
+    assert {cell.value for cell in sheet["H"][1:-1]} == {5}

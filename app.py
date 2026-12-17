@@ -8,6 +8,10 @@
 #    under a close-up of that line so they're easy to check.
 #    Yellow boxes are ones the reader wasn't sure about (hover for why).
 # 3. "Export to Excel" saves every page's scores to the export destination.
+#    If that workbook already exists the rubrics are added to it (or saved to
+#    a new file, if picked instead), so one workbook can collect every class.
+#    "Add to Existing File" picks a workbook from before to add to, e.g. for a
+#    rubric that was missed. Each topic's average is in the row underneath.
 #
 # Run it with:  python app.py
 
@@ -53,7 +57,21 @@ from PySide6.QtWidgets import (
 )
 
 from grader import QUESTIONS
-from pipeline import HEADER_FIELDS, PageResult, check_answer, count_pages, get_template, header_strip, missing_header, scan_pdf, write_xlsx
+from pipeline import (
+    HEADER_FIELDS,
+    GradesFileError,
+    PageResult,
+    add_to_xlsx,
+    check_answer,
+    check_grades_file,
+    count_pages,
+    count_repeats,
+    get_template,
+    header_strip,
+    missing_header,
+    scan_pdf,
+    write_xlsx,
+)
 
 UPLOAD_ORANGE = "#FFA042"
 UPLOAD_ORANGE_HOVER = "#FF8E1F"  # while files are dragged over the panel
@@ -134,24 +152,46 @@ def ask_yes_no(parent: QWidget, title: str, text: str) -> bool:
     return QMessageBox.question(parent, title, text) == QMessageBox.StandardButton.Yes
 
 
-def ask_replace(parent: QWidget, path: Path) -> str:
-    # Returns "replace", "elsewhere" or "cancel".
-    box = QMessageBox(QMessageBox.Icon.Question, "Replace file?", f"{path.name} already exists in {path.parent}.\n\nReplace it?", parent=parent)
-    replace = box.addButton("Replace", QMessageBox.ButtonRole.AcceptRole)
-    elsewhere = box.addButton("Save somewhere else...", QMessageBox.ButtonRole.ActionRole)
+def ask_choice(parent: QWidget, title: str, text: str, choices: list[tuple[str, str]]) -> str:
+    # A question with a button per (button text, answer); the first is the
+    # default. Returns the clicked button's answer, or "cancel".
+    box = QMessageBox(QMessageBox.Icon.Question, title, text, parent=parent)
+    buttons = {box.addButton(label, QMessageBox.ButtonRole.AcceptRole if index == 0 else QMessageBox.ButtonRole.ActionRole): answer for index, (label, answer) in enumerate(choices)}
     box.addButton(QMessageBox.StandardButton.Cancel)
-    box.setDefaultButton(replace)
+    box.setDefaultButton(next(iter(buttons)))
     box.exec()
-    if box.clickedButton() is replace:
-        return "replace"
-    return "elsewhere" if box.clickedButton() is elsewhere else "cancel"
+    return buttons.get(box.clickedButton(), "cancel")
 
 
-def choose_export_path(parent: QWidget, start: Path) -> Path | None:
-    path, _ = QFileDialog.getSaveFileName(parent, "Choose where to save the Excel file", str(start), "Excel workbooks (*.xlsx)")
+def ask_add_or_new(parent: QWidget, path: Path) -> str:
+    # Returns "add", "new" or "cancel".
+    text = f"{path.name} already exists in {path.parent}.\n\nAdd these rubrics to it, or save them to a new Excel file?"
+    return ask_choice(parent, "Add to this file?", text, [("Add to It", "add"), ("Save to a New File...", "new")])
+
+
+def ask_repeats(parent: QWidget, path: Path, repeats: int) -> str:
+    # Some rubrics on screen are already in the file. Returns "replace", "add" or "cancel".
+    one = repeats == 1
+    text = (
+        f"{plural(repeats, 'rubric')} on this screen {'is' if one else 'are'} already in {path.name} "
+        f"(same PDF name, page and rubric #), probably from exporting {'it' if one else 'them'} before.\n\n"
+        f"Replace {'that row' if one else 'those rows'} with the scores on screen, or add {'it' if one else 'them'} as new rows?"
+    )
+    return ask_choice(parent, "Already in this file", text, [("Replace", "replace"), ("Add as New Rows", "add")])
+
+
+def choose_new_path(parent: QWidget, start: Path) -> Path | None:
+    # The file chooser itself asks before an existing file is picked, and that file is then replaced.
+    path, _ = QFileDialog.getSaveFileName(parent, "Save to a new Excel file", str(start), "Excel workbooks (*.xlsx)")
     if not path:
         return None
     return as_xlsx(Path(path))
+
+
+def choose_existing_path(parent: QWidget, start: Path) -> Path | None:
+    folder = start if start.is_file() else start.parent
+    path, _ = QFileDialog.getOpenFileName(parent, "Choose the Excel file to add the rubrics to", str(folder), "Excel workbooks (*.xlsx)")
+    return Path(path) if path else None
 
 
 def as_xlsx(path: Path) -> Path:
@@ -176,6 +216,17 @@ def show_info(parent: QWidget, title: str, text: str) -> None:
 
 def plural(number: int, word: str, words: str | None = None) -> str:
     return f"{number} {word if number == 1 else words or word + 's'}"
+
+
+def export_summary(added: int, replaced: int, added_to_file: bool) -> str:
+    # "Saved 3 rubrics to", "Added 1 rubric to", "Added 2 and replaced 3 rubrics in"...
+    if not added_to_file:
+        return f"Saved {plural(added, 'rubric')} to"
+    if not replaced:
+        return f"Added {plural(added, 'rubric')} to"
+    if not added:
+        return f"Replaced {plural(replaced, 'rubric')} in"
+    return f"Added {added} and replaced {plural(replaced, 'rubric')} in"
 
 
 class ScanWorker(QObject):
@@ -310,13 +361,16 @@ class UploadScreen(QWidget):
         zone.addWidget(self.message, 0, Qt.AlignmentFlag.AlignHCenter)
         zone.addStretch(2)
 
-        self.destination_button = QPushButton("Edit Export Destination", objectName="secondary")
-        self.destination_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.destination = QLabel(objectName="destination")
+        self.new_file_button = QPushButton("New Excel File", objectName="secondary")
+        self.existing_file_button = QPushButton("Add to Existing File", objectName="secondary")
+        for button in (self.new_file_button, self.existing_file_button):
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.destination = QLabel(objectName="destination", wordWrap=True)
 
         bottom = QHBoxLayout()
         bottom.setSpacing(18)
-        bottom.addWidget(self.destination_button)
+        bottom.addWidget(self.new_file_button)
+        bottom.addWidget(self.existing_file_button)
         bottom.addWidget(self.destination, 1)
 
         layout = QVBoxLayout(self)
@@ -839,6 +893,8 @@ class MainWindow(QMainWindow):
         self.settings = settings or QSettings("FoD Rubric Grader", "FoD Rubric Grader")
         self.pages: list[PageResult] = []
         self.unsaved = False  # edits or new pages since the last export
+        self.start_fresh = False  # the destination was picked as a new file, so the next export replaces anything there
+        self.adding_to: Path | None = None  # a workbook already chosen to add to (picked, or exported to), so export doesn't ask again
         self.thread: QThread | None = None
         self.worker: ScanWorker | None = None
         QPixmapCache.setCacheLimit(PIXMAP_CACHE_KB)
@@ -851,7 +907,8 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(self.stack)
 
         self.upload.files_chosen.connect(self.start_scan)
-        self.upload.destination_button.clicked.connect(self.choose_destination)
+        self.upload.new_file_button.clicked.connect(self.choose_new_file)
+        self.upload.existing_file_button.clicked.connect(self.choose_existing_file)
         self.review.page_list.page_selected.connect(self.show_page)
         self.review.panel.edited.connect(self.page_edited)
         self.review.panel.export_button.clicked.connect(self.export)
@@ -872,20 +929,41 @@ class MainWindow(QMainWindow):
         documents = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
         return Path(documents) / "rubric_grades.xlsx"
 
-    def choose_destination(self) -> bool:
-        path = choose_export_path(self, self.export_path())
+    def choose_new_file(self) -> bool:
+        path = choose_new_path(self, self.export_path())
         if path is None:
             return False
-        self.settings.setValue("export_path", str(path))
-        self.update_destination()
+        self.set_destination(path, start_fresh=True)
         return True
+
+    def choose_existing_file(self) -> bool:
+        path = choose_existing_path(self, self.export_path())
+        if path is None:
+            return False
+        try:
+            check_grades_file(path)  # say now, not at export, if rubrics can't be added to it
+        except GradesFileError as error:
+            show_warning(self, "Can't add to this file", str(error))
+            return False
+        except OSError as error:
+            show_warning(self, "Can't add to this file", f"Couldn't open {path.name}.\n({error.strerror or error})")
+            return False
+        self.set_destination(path, start_fresh=False)
+        self.adding_to = path
+        return True
+
+    def set_destination(self, path: Path, start_fresh: bool) -> None:
+        self.settings.setValue("export_path", str(path))
+        self.start_fresh = start_fresh
+        self.update_destination()
 
     def update_destination(self) -> None:
         # Show the folder and file name; the full path is in the tooltip.
         path = self.export_path()
         short = Path(path.parent.name) / path.name
+        adding = path.is_file() and not self.start_fresh
         for label, verb in ((self.upload.destination, "Exports to"), (self.review.panel.destination, "Saves to")):
-            label.setText(f"{verb} {short}")
+            label.setText(f"{'Adds to' if adding else verb} {short}")
             label.setToolTip(str(path))
 
     # --- reading PDFs -------------------------------------------------------
@@ -921,6 +999,7 @@ class MainWindow(QMainWindow):
         if not self.pages:
             self.upload.show_message("No pages could be read. Try another PDF.")
             return
+        self.update_destination()  # the file may have been made or removed since
         self.stack.setCurrentWidget(self.review)
         if self.review.page_list.current < 0:
             self.review.page_list.select(0)
@@ -989,28 +1068,47 @@ class MainWindow(QMainWindow):
         if problems and not ask_yes_no(self, "Export anyway?", "\n".join(problems) + "\n\nExport anyway?"):
             return
 
+        # A workbook that's already there is added to, not replaced, unless it
+        # was just picked as a new file. Ask first, except for the workbook
+        # this session already saved to.
         path = self.export_path()
-        if path.exists():
-            choice = ask_replace(self, path)
-            if choice == "cancel" or (choice == "elsewhere" and not self.choose_destination()):
+        add = path.is_file() and not self.start_fresh
+        if add and path != self.adding_to:
+            choice = ask_add_or_new(self, path)
+            if choice == "cancel" or (choice == "new" and not self.choose_new_file()):
                 return
-            path = self.export_path()
+            path, add = self.export_path(), choice == "add"
         while True:
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                write_xlsx(self.pages, path)
+                if add:
+                    repeats = count_repeats(self.pages, path)  # e.g. exported once already, then fixed
+                    choice = ask_repeats(self, path, repeats) if repeats else "replace"
+                    if choice == "cancel":
+                        return
+                    added, replaced = add_to_xlsx(self.pages, path, replace_repeats=choice == "replace")
+                else:
+                    write_xlsx(self.pages, path)
+                    added, replaced = len(self.pages), 0
                 break
+            except GradesFileError as error:
+                question = f"{error}\n\nSave to a new Excel file instead?"
+                if not ask_yes_no(self, "Can't add to this file", question) or not self.choose_new_file():
+                    return
             except OSError as error:
                 if isinstance(error, PermissionError) and path.exists():
                     reason = "If the file is open in Excel, close it and try again."
                 else:
                     reason = "The folder may be missing, or you may not be allowed to save there."
-                question = f"Couldn't save {path}.\n\n{reason}\n({error.strerror or error})\n\nSave somewhere else?"
-                if not ask_yes_no(self, "Export failed", question) or not self.choose_destination():
+                question = f"Couldn't save {path}.\n\n{reason}\n({error.strerror or error})\n\nSave to a new file somewhere else?"
+                if not ask_yes_no(self, "Export failed", question) or not self.choose_new_file():
                     return
-                path = self.export_path()
+            path, add = self.export_path(), False
         self.unsaved = False
-        show_info(self, "Exported", f"Saved {plural(len(self.pages), 'page')} to\n{path}")
+        self.start_fresh = False
+        self.adding_to = path
+        self.update_destination()
+        show_info(self, "Exported", f"{export_summary(added, replaced, add)}\n{path}")
 
     def closeEvent(self, event) -> None:
         if self.unsaved and self.pages and not ask_yes_no(self, "Quit without exporting?", "The scores haven't been exported to Excel yet. Quit anyway?"):
