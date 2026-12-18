@@ -40,7 +40,7 @@ HEADER_BY_KEY = {header.key: header for header in HEADER_FIELDS}
 
 
 HEADER_AREA = (15, 30, 570, 72) # The "Class Time / Team # / Presentation Round #" line in PDF, (left, top, right, bottom)
-COLUMNS = ["File", "Page", "Rubric"] + [header.label for header in HEADER_FIELDS] + [question.label for question in QUESTIONS] + [f"{question.label} Name" for question in QUESTIONS if question.name_box is not None] + ["Comments"]
+COLUMNS = ["File", "Page #", "Rubric"] + [header.label for header in HEADER_FIELDS] + [question.label for question in QUESTIONS] + [f"{question.label} Name" for question in QUESTIONS if question.name_box is not None] + ["Comments"]
 LABEL_COLUMNS = 3 + len(HEADER_FIELDS)  # File, Page, Rubric, Class Time, Team # and Round # name each row
 
 QUESTIONS_BY_KEY = {question.key: question for question in QUESTIONS}
@@ -50,8 +50,8 @@ UNREAD_NOTE = "This page couldn't be read. Type the score from the paper."
 
 SHEET_TITLE = "Grades"
 AVERAGE_LABEL = "Average"  # in the File column of the row under the rubrics
-KEY_COLUMNS = ("File", "Page", "Rubric")  # a row already in a workbook is the same rubric if these match
-REQUIRED_COLUMNS = ["File", "Page"] + [topic.label for topic in TOPICS]  # what a workbook needs before rubrics can be added to it
+KEY_COLUMNS = ("File", "Page #", "Rubric")  # a row already in a workbook is the same rubric if these match
+REQUIRED_COLUMNS = ["File", "Page #"] + [topic.label for topic in TOPICS]  # what a workbook needs before rubrics can be added to it
 
 HEADER_FILL = PatternFill("solid", fgColor="FFD9B3")
 LABEL_FILL = PatternFill("solid", fgColor="F2F2F2")
